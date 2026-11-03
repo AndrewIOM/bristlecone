@@ -125,6 +125,7 @@ module Language =
             | Divide of ModelExpressionUntyped * ModelExpressionUntyped
             | Mod of ModelExpressionUntyped * ModelExpressionUntyped
             | Power of ModelExpressionUntyped * ModelExpressionUntyped
+            | Sqrt of ModelExpressionUntyped
             | Logarithm of ModelExpressionUntyped
             | Exponential of ModelExpressionUntyped
             | Conditional of
@@ -185,6 +186,9 @@ module Language =
 
         static member Pow(ME a: ModelExpression<'u>, ME p: ModelExpression<1>) : ModelExpression<'u> =
             ME(Untyped.Power(a, p))
+
+        static member Sqrt(ME a: ModelExpression<'u>) : ModelExpression<'u^(1/2)> =
+            ME(Untyped.Sqrt a)
 
         static member Log(ME a: ModelExpression<1>) : ModelExpression<1> = ME(Untyped.Logarithm a)
 
@@ -260,6 +264,10 @@ module Language =
         let (ME e) = expExpr
         ME(Untyped.Power(b, e))
 
+    let Sqrt<[<Measure>] 'u> (baseExpr: ModelExpression<'u>) : ModelExpression<'u^(1/2)> =
+        let (ME b) = baseExpr
+        ME(Untyped.Sqrt b)
+
     /// The natural logarithm of an expression.
     let Logarithm (expr: ModelExpression<1>) : ModelExpression<1> =
         let (ME e) = expr
@@ -290,6 +298,7 @@ module Language =
             | ME(Subtract(l, r)) -> sprintf "S[%s;%s]" (exprCode (ME l)) (exprCode (ME r))
             | ME(Divide(l, r)) -> sprintf "D[%s;%s]" (exprCode (ME l)) (exprCode (ME r))
             | ME(Power(l, r)) -> sprintf "Pow[%s;%s]" (exprCode (ME l)) (exprCode (ME r))
+            | ME(Sqrt x) -> sprintf "Sqrt[%s]" (exprCode (ME x))
             | ME(Conditional(c, t, f)) -> sprintf "If[%s;%s;%s]" (exprCode (ME c)) (exprCode (ME t)) (exprCode (ME f))
             | ME(Label(n, m)) -> sprintf "L[%s;%s]" n (exprCode (ME m))
             | ME Invalid -> "Invalid"
@@ -516,6 +525,8 @@ module Language =
             | ME(Subtract(l, r)) -> withCache expr (fun () -> (build (ME l), build (ME r)) |> fun (l,r) -> <@ backend.sub %l %r @>)
 
             | ME(Divide(l, r)) -> withCache expr (fun () -> (build (ME l), build (ME r)) |> fun (l,r) -> <@ backend.div %l %r @>)
+
+            | ME(Sqrt x) -> withCache expr (fun () -> ops.sqrt (build (ME x)))
 
             | ME(Power(l, r)) -> withCache expr (fun () -> (build (ME l), build (ME r)) |> fun (l,r) -> <@ backend.pow %l %r @>)
 
