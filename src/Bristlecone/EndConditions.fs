@@ -134,9 +134,10 @@ module EndConditions =
                     |> List.take (Units.removeUnitFromInt nSteps)
                     |> List.pairwise
                     |> List.map (fun ((_, θ1), (_, θ2)) ->
-                        // Array.zip θ1 θ2 |> Array.map (fun (a,b) -> (a - b) * (a - b)))
-                        //Stats.squaredLength (θ1 - θ2) |> Typed.Scalar.toFloat)
-                        failwith "not finished")
+                        // Squared length:
+                        Array.zip θ1 θ2
+                        |> Array.sumBy(fun (a,b) -> (a - b) * (a - b))
+                    )
 
                 if List.forall (fun d -> d < threshold) jumps then
                     Stationary

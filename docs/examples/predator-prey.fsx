@@ -105,6 +105,8 @@ let ``predator-prey`` =
     |> Model.estimateParameter β
     |> Model.estimateParameter δ
     |> Model.estimateParameter γ
+    |> Model.estimateParameter σH
+    |> Model.estimateParameter σL
     |> Model.useLikelihoodFunction NLL
     |> Model.compile
 
