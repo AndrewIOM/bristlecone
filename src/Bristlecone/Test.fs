@@ -141,7 +141,7 @@ module Test =
 
     /// Ensures settings are valid for a test, by ensuring that
     /// start values have been set for each equation.
-    let isValidSettings (model: ModelSystem.ModelSystem<'S,'V,'modelTimeUnit>) testSettings =
+    let isValidSettings (model: ModelSystem.ModelSystem<'S, 'V, 'modelTimeUnit>) testSettings =
         let equationKeys =
             match model.Equations with
             | DifferenceEqs eqs -> eqs |> Map.toList |> List.map fst
@@ -168,12 +168,13 @@ module Test =
             | DifferentialEqs e -> Map.keys e
 
 
-        let tryMakeDummySeries<[<Measure>] 'state, 'date, 'yearType, [<Measure>] 'timeunit, 'timespan, 'S when 'date: comparison>
+        let tryMakeDummySeries<[<Measure>] 'state, 'date, 'yearType, [<Measure>] 'timeunit, 'timespan, 'S
+            when 'date: comparison>
             (startDate: 'date)
             (resolution: Resolution.FixedTemporalResolution<'timespan>)
             (length: int)
             (dateMode: DateMode.DateMode<'date, 'yearType, 'timespan>)
-            (t1: CodedMap<FsScalar<'S,'state>>)
+            (t1: CodedMap<FsScalar<'S, 'state>>)
             =
 
             let mkTimeSeries (t1: float<'state> option) =
@@ -197,8 +198,8 @@ module Test =
         /// Generate time-series for a given engine and model, and
         /// for a particular point in optim-space.
         let tryGenerateData'
-            (engine: EstimationEngine.EstimationEngine<'S,'V,'M,'date,'timespan,'modelTimeUnit,'state,'space>)
-            (model: ModelSystem<'S,'V,'modelTimeUnit>)
+            (engine: EstimationEngine.EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'space>)
+            (model: ModelSystem<'S, 'V, 'modelTimeUnit>)
             (testSettings: TestSettings<'state, 'date, 'timeunit, 'timespan>)
             rnd
             thetaPool
@@ -214,7 +215,11 @@ module Test =
 
             let t1 =
                 testSettings.StartValues
-                |> Map.map (fun _ v -> v |> Units.removeUnitFromFloat |> (*) 1.<state> |> ofScalar engine.Backend.scalarBackend)
+                |> Map.map (fun _ v ->
+                    v
+                    |> Units.removeUnitFromFloat
+                    |> (*) 1.<state>
+                    |> ofScalar engine.Backend.scalarBackend)
 
             // Setup dummy timeline for solver (all values = nan, except t1 = custom t1).
             // Observed series are defined as those with a start value set (t1).
@@ -261,9 +266,16 @@ module Test =
             let timeline = conditioned.ObservedForPairing |> TimeFrame.dates |> List.toArray
 
             let constants = Scalar.constants engine.Backend
-            let invalidValue : FsScalar<'S,state> = constants.invalid |> Scalar.retype
+            let invalidValue: FsScalar<'S, state> = constants.invalid |> Scalar.retype
+
             let predicted =
-                Objective.predict invalidValue solver model.Measures (thetaReal |> Array.ofList |> ofVector engine.Backend.vectorBackend engine.Backend.vectorAccess)
+                Objective.predict
+                    invalidValue
+                    solver
+                    model.Measures
+                    (thetaReal
+                     |> Array.ofList
+                     |> ofVector engine.Backend.vectorBackend engine.Backend.vectorAccess)
                 |> Map.map (fun _ v ->
                     Vector.toArrayFloat engine.Backend.scalarBackend v
                     |> Array.map (Units.removeUnitFromFloat >> LanguagePrimitives.FloatWithMeasure<'T>)
@@ -278,9 +290,10 @@ module Test =
         /// Generate data and check that it complies with the
         /// given ruleset.
         let rec tryGenerateData
-            (engine: EstimationEngine.EstimationEngine<'S,'V,'M,'date, 'timespan, 'modelTimeUnit, 'state,'optimSpace>)
+            (engine:
+                EstimationEngine.EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'optimSpace>)
             (settings: TestSettings<'state, 'date, 'timeunit, 'timespan>)
-            (model: ModelSystem.ModelSystem<'S,'V,'modelTimeUnit>)
+            (model: ModelSystem.ModelSystem<'S, 'V, 'modelTimeUnit>)
             attempts
             =
             let randomPool = Parameter.Pool.drawRandom engine.Random model.Parameters

@@ -14,20 +14,20 @@ module NegLogLikelihood =
     open Bristlecone.Numerics.Typed
 
     /// A small helper for unit-safety when working with units-of-measure-based Language types.
-    let internal getParamValue<'S,[<Measure>] 'u>
+    let internal getParamValue<'S, [<Measure>] 'u>
         (paramAccessor: ParameterValueAccessor<'S>)
         (par: Language.IncludedParameter<'u>)
-        : FsScalar<'S,'u> =
+        : FsScalar<'S, 'u> =
         paramAccessor.Get par.ParamId.Inner.Value |> Scalar.retype
 
     let internal paramToAny<[<Measure>] 'u> (p: Language.IncludedParameter<'u>) =
         let boxed = Parameter.Pool.stripUnit<'u> p.ParamId.Inner.Value p.Parameter
         p.ParamId.Inner, boxed
 
-    let inline internal getData<[<Measure>] 'u, [<Measure>] 'state,'S,'V>
+    let inline internal getData<[<Measure>] 'u, [<Measure>] 'state, 'S, 'V>
         (obsKey: Language.Require.ObsForLikelihood<'u>)
-        (pairs: CodedMap<SeriesPair<'S,'V,'state>>)
-        : SeriesPair<'S,'V,'u> =
+        (pairs: CodedMap<SeriesPair<'S, 'V, 'state>>)
+        : SeriesPair<'S, 'V, 'u> =
         let key =
             match obsKey with
             | Language.Require.StateObs r -> r.Code
@@ -55,7 +55,7 @@ module NegLogLikelihood =
                 failwithf "The specified %s parameter must be positive-only" label
         | Parameter.Constraint.Unconstrained -> failwithf "The specified %s parameter must be positive-only" label
 
-    let private likelihoodTag (b:NumericBackend<'S,'S>) = ofScalar b 1.<``-logL``>
+    let private likelihoodTag (b: NumericBackend<'S, 'S>) = ofScalar b 1.<``-logL``>
 
 
     /// <summary>Functions representing how variance is handled
@@ -63,12 +63,16 @@ module NegLogLikelihood =
     module Variance =
 
         /// A variance function maps expected values to per-point σ
-        type VarianceFunction<'S,'V,'M, [<Measure>] 'sigma, [<Measure>] 'x> =
-            { Evaluate: NumericEngine<'S,'V,'M> -> ParameterValueAccessor<'S> -> FsVector<'S,'V,'x> -> FsVector<'S,'V,'sigma>
+        type VarianceFunction<'S, 'V, 'M, [<Measure>] 'sigma, [<Measure>] 'x> =
+            { Evaluate:
+                NumericEngine<'S, 'V, 'M>
+                    -> ParameterValueAccessor<'S>
+                    -> FsVector<'S, 'V, 'x>
+                    -> FsVector<'S, 'V, 'sigma>
               RequiredParameters: (ShortCode.ShortCode * Parameter.Pool.ParameterNoUnit) list }
 
         /// Variance is constant within through time.
-        let constant sigma : VarianceFunction<'S,'V,'M, 'x, 'x> =
+        let constant sigma : VarianceFunction<'S, 'V, 'M, 'x, 'x> =
             { Evaluate =
                 fun numEngine accessor expected ->
                     let sigmaVal = getParamValue accessor sigma
@@ -76,7 +80,7 @@ module NegLogLikelihood =
               RequiredParameters = [ paramToAny sigma ] }
 
         /// Variance is proportional to the expected value (σ = σ0 * x).
-        let proportional (sigma0: Language.IncludedParameter<'sigma / 'x>) : VarianceFunction<'S,'V,'M,'sigma, 'x> =
+        let proportional (sigma0: Language.IncludedParameter<'sigma / 'x>) : VarianceFunction<'S, 'V, 'M, 'sigma, 'x> =
             { Evaluate =
                 fun _ accessor expected ->
                     let sigma0Val = getParamValue accessor sigma0
@@ -89,7 +93,7 @@ module NegLogLikelihood =
         let exponential
             (sigma0: Language.IncludedParameter<'u>)
             (sigma1: Language.IncludedParameter<1 / 'v>)
-            : VarianceFunction<'S,'V,'M,'u, 'v> =
+            : VarianceFunction<'S, 'V, 'M, 'u, 'v> =
             { Evaluate =
                 fun _ accessor expected ->
                     let sigma0Val = getParamValue accessor sigma0
@@ -102,7 +106,10 @@ module NegLogLikelihood =
 
         /// Residual sum of squares. Provides a simple metric of distance between
         /// observed data and model predictions.
-        let sumOfSquares (numEngine: NumericEngine<'S,'V,'M>) (keys: Language.Require.ObsForLikelihood<'s> list) : Likelihood<'S,'V,'state> =
+        let sumOfSquares
+            (numEngine: NumericEngine<'S, 'V, 'M>)
+            (keys: Language.Require.ObsForLikelihood<'s> list)
+            : Likelihood<'S, 'V, 'state> =
             fun _ data ->
                 keys
                 |> List.map (fun k ->
@@ -121,12 +128,12 @@ module NegLogLikelihood =
 
         /// Negative log likelihood for a bivariate normal distribution.
         /// For two random variables with bivariate normal N(u1,u2,sigma1,sigma2,rho).
-        let internal gaussianVec<'S,'V,'M, [<Measure>] 'u>
-            (eng: NumericEngine<'S,'V,'M>)
-            (sigma: FsVector<'S,'V,'u>)
-            (obsx: FsVector<'S,'V,'u>)
-            (expx: FsVector<'S,'V,'u>)
-            : FsVector<'S,'V,``-logL``> =
+        let internal gaussianVec<'S, 'V, 'M, [<Measure>] 'u>
+            (eng: NumericEngine<'S, 'V, 'M>)
+            (sigma: FsVector<'S, 'V, 'u>)
+            (obsx: FsVector<'S, 'V, 'u>)
+            (expx: FsVector<'S, 'V, 'u>)
+            : FsVector<'S, 'V, ``-logL``> =
 
             let diffx = obsx - expx
             let constants = Scalar.constants eng
@@ -140,18 +147,18 @@ module NegLogLikelihood =
             (term1 + term2 + term3) * likelihoodTag eng.scalarBackend
 
         let internal gaussian'
-            (numEng: NumericEngine<'S,'V,'M>)
-            (mkVariance: Variance.VarianceFunction<'S,'V,'M,'u,'u>)
+            (numEng: NumericEngine<'S, 'V, 'M>)
+            (mkVariance: Variance.VarianceFunction<'S, 'V, 'M, 'u, 'u>)
             (key: Language.Require.ObsForLikelihood<'u>)
-            : Likelihood<'S,'V,'state> =
-            
+            : Likelihood<'S, 'V, 'state> =
+
             let fn paramAccessor data =
                 let x = data |> getData key
                 let obsx = Vector.tail x.Observed
                 let expx = Vector.tail x.Expected
                 let sigma = mkVariance.Evaluate numEng paramAccessor expx
                 gaussianVec numEng sigma obsx expx |> Vector.sum numEng.scalarBackend
-            
+
             { Evaluate = fn
               RequiredParameters = mkVariance.RequiredParameters
               RequiredCodes = [ obsKeyToLikelihoodKey key ] }
@@ -160,21 +167,25 @@ module NegLogLikelihood =
         /// Log likelihood function for single equation system, assuming constant (homoscedastic) Gaussian error for x.
         /// Requires a parameter 'σ[x]' to be included in any `ModelSystem` that uses it.
         /// </summary>
-        let gaussian  (numEng: NumericEngine<'S,'V,'M>) (key: Language.Require.ObsForLikelihood<'s>) sigmax : Likelihood<'S,'V,'state> =
+        let gaussian
+            (numEng: NumericEngine<'S, 'V, 'M>)
+            (key: Language.Require.ObsForLikelihood<'s>)
+            sigmax
+            : Likelihood<'S, 'V, 'state> =
             gaussian' numEng (Variance.constant sigmax) key
 
         /// Negative log likelihood for a bivariate normal distribution.
         /// For two random variables with bivariate normal N(u1,u2,sigma1,sigma2,rho).
         let internal bivariateGaussianVec
-            (eng: NumericEngine<'S,'V,'M>)
-            (sigmax: FsScalar<'S,'ux>)
-            (sigmay: FsScalar<'S,'uy>)
-            (rho: FsScalar<'S,1>)
-            (obsx: FsVector<'S,'V,'ux>)
-            (obsy: FsVector<'S,'V,'uy>)
-            (expx: FsVector<'S,'V,'ux>)
-            (expy: FsVector<'S,'V,'uy>)
-            : FsVector<'S,'V,1> =
+            (eng: NumericEngine<'S, 'V, 'M>)
+            (sigmax: FsScalar<'S, 'ux>)
+            (sigmay: FsScalar<'S, 'uy>)
+            (rho: FsScalar<'S, 1>)
+            (obsx: FsVector<'S, 'V, 'ux>)
+            (obsy: FsVector<'S, 'V, 'uy>)
+            (expx: FsVector<'S, 'V, 'ux>)
+            (expy: FsVector<'S, 'V, 'uy>)
+            : FsVector<'S, 'V, 1> =
 
             let constants = Scalar.constants eng
 
@@ -187,7 +198,7 @@ module NegLogLikelihood =
             let q =
                 constants.half
                 * (constants.one / (constants.one - Scalar.square rho))
-                * (zta1 - zta2 + zta3: FsVector<'S,'V,1>)
+                * (zta1 - zta2 + zta3: FsVector<'S, 'V, 1>)
 
             let logNorm =
                 Scalar.log (constants.pi * constants.two)
@@ -203,19 +214,19 @@ module NegLogLikelihood =
         /// Log likelihood function for dual simultaneous system, assuming Gaussian error for both x and y.
         /// Requires parameters 'σ[x]', 'σ[y]' and 'ρ' to be defined and passed as arguments.
         /// </summary>
-        let bivariateGaussian<[<Measure>] 'ux, [<Measure>] 'uy, [<Measure>] 'state, 'S,'V>
+        let bivariateGaussian<[<Measure>] 'ux, [<Measure>] 'uy, [<Measure>] 'state, 'S, 'V>
             numEngine
             (key1: Language.Require.ObsForLikelihood<'ux>)
             (key2: Language.Require.ObsForLikelihood<'uy>)
             (sigmax: Language.IncludedParameter<'ux>)
             (sigmay: Language.IncludedParameter<'uy>)
             (rho: Language.IncludedParameter<1>)
-            : Likelihood<'S,'V,'state> =
+            : Likelihood<'S, 'V, 'state> =
 
             requirePositiveParam "σ[x]" sigmax
             requirePositiveParam "σ[y]" sigmay
 
-            let fn (paramAccessor: ParameterValueAccessor<'S>) (data: CodedMap<SeriesPair<'S,'V,'state>>) =
+            let fn (paramAccessor: ParameterValueAccessor<'S>) (data: CodedMap<SeriesPair<'S, 'V, 'state>>) =
                 let x = data |> getData key1
                 let y = data |> getData key2
 
@@ -231,17 +242,17 @@ module NegLogLikelihood =
                 bivariateGaussianVec numEngine sigmax sigmay rho obsx obsy expx expy
                 |> Vector.sum numEngine.scalarBackend
                 |> (*) (likelihoodTag numEngine.scalarBackend)
-            
+
             { Evaluate = fn
               RequiredParameters = [ paramToAny sigmax; paramToAny sigmay; paramToAny rho ]
               RequiredCodes = [ obsKeyToLikelihoodKey key1; obsKeyToLikelihoodKey key2 ] }
 
         let internal logGaussianVec
             numEngine
-            (sigma: FsVector<'S,'V,1>)
-            (obsx: FsVector<'S,'V,1>)
-            (expx: FsVector<'S,'V,1>)
-            : FsVector<'S,'V,``-logL``> =
+            (sigma: FsVector<'S, 'V, 1>)
+            (obsx: FsVector<'S, 'V, 1>)
+            (expx: FsVector<'S, 'V, 1>)
+            : FsVector<'S, 'V, ``-logL``> =
 
             let constants = Scalar.constants numEngine
 
@@ -255,14 +266,14 @@ module NegLogLikelihood =
             let term2 = Vector.log sigma
             let term3 = Vector.log obsx
             let term4 = constants.half * Vector.square (diff / sigma)
-            
+
             (term1 + term2 + term3 + term4) * likelihoodTag numEngine.scalarBackend
 
         let internal logGaussian'
             numEng
-            (mkVariance: Variance.VarianceFunction<'S,'V,'M,1, 1>)
+            (mkVariance: Variance.VarianceFunction<'S, 'V, 'M, 1, 1>)
             (key: Language.Require.ObsForLikelihood<1>)
-            : Likelihood<'S,'V,'state> =
+            : Likelihood<'S, 'V, 'state> =
             fun (paramAccessor: ParameterValueAccessor<'S>) data ->
                 let x = data |> getData key
                 let obsx = Vector.tail x.Observed
@@ -274,14 +285,18 @@ module NegLogLikelihood =
                   RequiredParameters = mkVariance.RequiredParameters
                   RequiredCodes = [ obsKeyToLikelihoodKey key ] }
 
-        let logGaussian eng key sigma : Likelihood<'S,'V,'state> =
+        let logGaussian eng key sigma : Likelihood<'S, 'V, 'state> =
             logGaussian' eng (Variance.constant sigma) key
 
     let Normal numEngine obs sigma = Internal.gaussian numEngine obs sigma
-    let NormalWithVariance numEngine obs varianceFn = Internal.gaussian' numEngine varianceFn obs
-    let LogNormal numEngine obs sigma = Internal.logGaussian numEngine obs sigma
+
+    let NormalWithVariance numEngine obs varianceFn =
+        Internal.gaussian' numEngine varianceFn obs
+
+    let LogNormal numEngine obs sigma =
+        Internal.logGaussian numEngine obs sigma
 
     let BivariateNormal numEngine key1 key2 sigmax sigmay rho =
         Internal.bivariateGaussian numEngine key1 key2 sigmax sigmay rho
 
-    let SumOfSquares numEngine obs : Likelihood<'S,'V,'state> = Internal.sumOfSquares numEngine obs
+    let SumOfSquares numEngine obs : Likelihood<'S, 'V, 'state> = Internal.sumOfSquares numEngine obs

@@ -137,6 +137,7 @@ module EndConditions =
                         // Array.zip θ1 θ2 |> Array.map (fun (a,b) -> (a - b) * (a - b)))
                         //Stats.squaredLength (θ1 - θ2) |> Typed.Scalar.toFloat)
                         failwith "not finished")
+
                 if List.forall (fun d -> d < threshold) jumps then
                     Stationary
                 else
@@ -147,7 +148,12 @@ module EndConditions =
     /// squared jumping distance (MSJD). The significance of the slope coefficient of a linear
     /// regression is assessed to determine if the MSJD is increasing through time for every
     /// parameter sequentially: if all p-values are >0.1, then the `EndCondition` is true.
-    let stationarySquaredJumpDistance' fixedBin pointsRequired slopeTol (log: LogEvent -> unit) : EndCondition<``optim-space``> =
+    let stationarySquaredJumpDistance'
+        fixedBin
+        pointsRequired
+        slopeTol
+        (log: LogEvent -> unit)
+        : EndCondition<``optim-space``> =
         fun results i ->
             if i % (fixedBin * pointsRequired) = 0<iteration> && i > 1<iteration> then
 
@@ -325,12 +331,12 @@ module EndConditions =
 
         module SimulatedAnnealing =
 
-            let preTuning<'S,'V> : EndCondition<``optim-space``> =
+            let preTuning<'S, 'V> : EndCondition<``optim-space``> =
                 combineAny [ whenVarianceStabilised 500<iteration> 0.02; atIteration 1500<iteration> ]
 
             /// Requires equlibrium to be approximated within every
             /// heating step. Better for classical SA.
-            let heatingStrict<'S,'V> : EndCondition<``optim-space``> =
+            let heatingStrict<'S, 'V> : EndCondition<``optim-space``> =
                 combineAny
                     [ combineAll
                           [ whenVarianceStabilised 200<iteration> 0.05
@@ -340,7 +346,7 @@ module EndConditions =
             /// Relaxed requirements that allows approximation of the
             /// stationary distribution at each temperature, without
             /// strict requirement.
-            let heatingRelaxed<'S,'V> : EndCondition<``optim-space``> =
+            let heatingRelaxed<'S, 'V> : EndCondition<``optim-space``> =
                 combineAny
                     [ whenVarianceStabilised 50<iteration> 0.10
                       whenWorstValuePlateaued 50<iteration>
@@ -348,7 +354,7 @@ module EndConditions =
 
             /// Annealing will stop when either: there is little movement in parameter space;
             /// no improvements are being made; or acceptance rates are very low.
-            let annealing<'S,'V> : EndCondition<``optim-space``> =
+            let annealing<'S, 'V> : EndCondition<``optim-space``> =
                 combineAny
                     [ whenNoBestValueImprovement 500<iteration>
                       whenStationary 1e-6<``optim-space``^2> 100<iteration>
@@ -376,16 +382,14 @@ module EndConditions =
                         |> Seq.map (fun x -> x.Value |> Seq.skip (x.Value.Length - shortestChainLength))
 
                     let parameterValueByChain =
-                        let thetaLength =
-                            (chains |> Seq.head).Value |> Seq.head |> snd |> Array.length
+                        let thetaLength = (chains |> Seq.head).Value |> Seq.head |> snd |> Array.length
 
                         [ 1..thetaLength ]
                         |> Seq.map (fun p ->
                             chainsEqualLength
                             |> Seq.map (fun chain ->
                                 chain
-                                |> Seq.map (fun v ->
-                                    v |> snd |> Array.item (p - 1) |> Units.removeUnitFromFloat)))
+                                |> Seq.map (fun v -> v |> snd |> Array.item (p - 1) |> Units.removeUnitFromFloat)))
 
                     printfn "Param values by chain: %A" parameterValueByChain
 

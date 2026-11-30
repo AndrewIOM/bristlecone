@@ -50,9 +50,10 @@ module ProfileLikelihood =
     open Bristlecone.EstimationEngine
     open Bristlecone.Optimisation
 
-    type EstimateFunction<'S,'V,'M,[<Measure>] 'modelTimeUnit, [<Measure>] 'state, 'subject, 'date, 'timeunit, 'timespan, [<Measure>] 'optimSpace> =
-        EstimationEngine<'S,'V,'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'optimSpace>
-            -> ModelSystem<'S,'V,'modelTimeUnit>
+    type EstimateFunction<'S, 'V, 'M, [<Measure>] 'modelTimeUnit, [<Measure>] 'state, 'subject, 'date, 'timeunit, 'timespan, [<Measure>] 'optimSpace>
+        =
+        EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'optimSpace>
+            -> ModelSystem<'S, 'V, 'modelTimeUnit>
             -> 'subject
             -> EstimationResult<'date, 'timeunit, 'timespan>
 
@@ -67,7 +68,7 @@ module ProfileLikelihood =
 
     /// The profile likelihood method samples the likelihood space
     /// around the Maximum Likelihood Estimate
-    let profile fit engine subject (hypothesis: ModelSystem<'S,'V,'modelTimeUnit>) n result =
+    let profile fit engine subject (hypothesis: ModelSystem<'S, 'V, 'modelTimeUnit>) n result =
 
         // Start at the MLE
         let hypothesisMle =
@@ -76,7 +77,9 @@ module ProfileLikelihood =
 
         // Perturb and re‑fit locally around the MLE
         let mle = result.Likelihood
-        let transforms = Parameter.Pool.compileTransformsBounded engine.Backend result.Parameters
+
+        let transforms =
+            Parameter.Pool.compileTransformsBounded engine.Backend result.Parameters
 
         let customFit =
             fit

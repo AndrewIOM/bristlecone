@@ -19,9 +19,9 @@ module Solver =
 
     /// Some runners return a paired set of time-index * scalars whereas others
     /// return a tuple of a list of time-index and vectors for each map item.
-    type RunnerOutput<'S,'V,[<Measure>] 'modelTimeUnit> =
-        | Paired of CodedMap<(float<'modelTimeUnit ``time index``> * FsScalar<'S,state>)[]>
-        | Unpaired of float<'modelTimeUnit ``time index``> list * CodedMap<FsVector<'S,'V,state>>
+    type RunnerOutput<'S, 'V, [<Measure>] 'modelTimeUnit> =
+        | Paired of CodedMap<(float<'modelTimeUnit ``time index``> * FsScalar<'S, state>)[]>
+        | Unpaired of float<'modelTimeUnit ``time index``> list * CodedMap<FsVector<'S, 'V, state>>
 
     /// Masks to only return the requested values, for example when
     /// comparing with observational data.
@@ -29,18 +29,23 @@ module Solver =
 
         /// Apply masking/normalisation to runner output, producing aligned vectors.
         let makeMaskOutput
-            (numEngine: NumericEngine<'S,'V,'M>)
+            (numEngine: NumericEngine<'S, 'V, 'M>)
             (stepType: StepType<'date>)
             (dateMode: DateMode.DateMode<'date, 'yearType, 'timespan>)
             (startDate: 'date)
             (dataTimeToIndexTime: DateMode.Conversion.ResolutionToModelUnits<'date, 'timespan, ``time index``>)
-            : RunnerOutput<'S,'V,1> -> CodedMap<FsVector<'S,'V,state>> =
+            : RunnerOutput<'S, 'V, 1> -> CodedMap<FsVector<'S, 'V, state>> =
 
             match stepType with
             | Internal ->
                 fun output ->
                     match output with
-                    | Paired vars -> vars |> Map.map (fun _ series -> series |> Array.map snd |> Stats.stack1D numEngine.vectorBackend numEngine.vectorAccess)
+                    | Paired vars ->
+                        vars
+                        |> Map.map (fun _ series ->
+                            series
+                            |> Array.map snd
+                            |> Stats.stack1D numEngine.vectorBackend numEngine.vectorAccess)
                     | Unpaired(_times, vars) -> vars
 
             | External obsDates ->
@@ -65,17 +70,18 @@ module Solver =
                         let keepMask =
                             times |> List.map (fun ti -> Set.contains ti obsTimes) |> List.toArray
 
-                        vars |> Map.map (fun _ v -> Vector.filterByMask numEngine.scalarBackend keepMask v)
+                        vars
+                        |> Map.map (fun _ v -> Vector.filterByMask numEngine.scalarBackend keepMask v)
 
 
     // Time conversion tailored for TypedTensor and time-index
     module internal TimeWrapping =
 
         /// Wrap a model equation written in 'timeUnit so it accepts time index.
-        let wrapTime<'S,'V,[<Measure>] 'timeUnit, [<Measure>] 'returnUnit>
+        let wrapTime<'S, 'V, [<Measure>] 'timeUnit, [<Measure>] 'returnUnit>
             (factor: float<'timeUnit / ``time index``>)
-            (eq: GenericModelEquation<'S,'V,'timeUnit, 'returnUnit>)
-            : GenericModelEquation<'S,'V,``time index``, 'returnUnit> =
+            (eq: GenericModelEquation<'S, 'V, 'timeUnit, 'returnUnit>)
+            : GenericModelEquation<'S, 'V, ``time index``, 'returnUnit> =
             fun pars env tIndex state ->
                 // Convert tIndex (Scalar<time-index>) -> Scalar<'timeUnit> by multiplying with factor
                 let tIndexF: float<``time index``> = Scalar.toFloat tIndex
@@ -83,30 +89,30 @@ module Solver =
                 eq pars env tModel state
 
         /// Wrap a model equation written in 'timeUnit so it accepts time index.
-        let wrapTimeDifference<'S,'V,[<Measure>] 'timeUnit>
+        let wrapTimeDifference<'S, 'V, [<Measure>] 'timeUnit>
             (factor: float<'timeUnit / ``time index``>)
-            (eq: StateEquation<'S,'V,'timeUnit>)
-            : StateEquation<'S,'V,``time index``> =
+            (eq: StateEquation<'S, 'V, 'timeUnit>)
+            : StateEquation<'S, 'V, ``time index``> =
             fun pars env tIndex state ->
                 let tIndexF = Scalar.toFloat tIndex
                 let tModel = Typed.ofScalar tIndex.Backend (tIndexF * factor)
                 eq pars env tModel state
 
         // For differential equations: return unit is 'state / 'timeUnit
-        let wrapTimeDifferential<'S,'V,[<Measure>] 'timeUnit>
+        let wrapTimeDifferential<'S, 'V, [<Measure>] 'timeUnit>
             (factor: float<'timeUnit / ``time index``>)
-            (eq: RateEquation<'S,'V,'timeUnit>)
-            : RateEquation<'S,'V,``time index``> =
+            (eq: RateEquation<'S, 'V, 'timeUnit>)
+            : RateEquation<'S, 'V, ``time index``> =
             fun pars env tIndex state ->
                 let tIndexF = Scalar.toFloat tIndex
                 let tModel = Typed.ofScalar tIndex.Backend (tIndexF * factor)
                 eq pars env tModel state |> Scalar.retype
 
         // Lift wrapping over a whole model form
-        let wrapModelForm<'S,'V,[<Measure>] 'timeUnit>
+        let wrapModelForm<'S, 'V, [<Measure>] 'timeUnit>
             (factor: float<'timeUnit / ``time index``>)
-            (mf: ModelForm<'S,'V,'timeUnit>)
-            : ModelForm<'S,'V,``time index``> =
+            (mf: ModelForm<'S, 'V, 'timeUnit>)
+            : ModelForm<'S, 'V, ``time index``> =
             match mf with
             | DifferenceEqs eqs -> eqs |> Map.map (fun _ e -> wrapTimeDifference factor e) |> DifferenceEqs
             | DifferentialEqs eqs -> eqs |> Map.map (fun _ e -> wrapTimeDifferential factor e) |> DifferentialEqs
@@ -118,22 +124,22 @@ module Solver =
         module DiscreteTime =
 
             let internal stepOnce
-                (eqs: CodedMap<StateEquation<'S,'V,``time index``>>)
-                (pars: FsVector<'S,'V,``parameter``>)
-                (env: CodedMap<FsScalar<'S,environment>>)
-                (t: FsScalar<'S,``time index``>)
-                (state: CodedMap<FsScalar<'S,state>>)
-                : CodedMap<FsScalar<'S,state>> =
+                (eqs: CodedMap<StateEquation<'S, 'V, ``time index``>>)
+                (pars: FsVector<'S, 'V, ``parameter``>)
+                (env: CodedMap<FsScalar<'S, environment>>)
+                (t: FsScalar<'S, ``time index``>)
+                (state: CodedMap<FsScalar<'S, state>>)
+                : CodedMap<FsScalar<'S, state>> =
                 eqs |> Map.map (fun key eq -> eq pars env t state.[key])
 
             let iterateDifference
-                (numericEngine: NumericEngine<'S,'V,'M>)
-                (eqs: CodedMap<StateEquation<'S,'V,``time index``>>)
+                (numericEngine: NumericEngine<'S, 'V, 'M>)
+                (eqs: CodedMap<StateEquation<'S, 'V, ``time index``>>)
                 (timeline: float<``time index``>[])
-                (envStream: CodedMap<FsScalar<'S,environment>>[])
-                (baselineValue: CodedMap<FsScalar<'S,state>>)
+                (envStream: CodedMap<FsScalar<'S, environment>>[])
+                (baselineValue: CodedMap<FsScalar<'S, state>>)
                 pars
-                : CodedMap<(float<``time index``> * FsScalar<'S,state>)[]> =
+                : CodedMap<(float<``time index``> * FsScalar<'S, state>)[]> =
                 let _, outputs =
                     ((baselineValue, eqs |> Map.map (fun _ _ -> [])), timeline |> Array.mapi (fun i ti -> i, ti))
                     ||> Array.fold (fun (state, acc) (i, tiVal) ->
@@ -159,11 +165,11 @@ module Solver =
             /// The fixed runner must include the baseline date in its timeline,
             /// but only returns values for t1..tN.
             let fixedRunner
-                (numericEngine: NumericEngine<'S,'V,'M>)
-                (eqs: CodedMap<StateEquation<'S,'V,``time index``>>)
+                (numericEngine: NumericEngine<'S, 'V, 'M>)
+                (eqs: CodedMap<StateEquation<'S, 'V, ``time index``>>)
                 (timeline: float<``time index``>[])
                 (envIndex: CodedMap<TimeIndex.TimeIndex<float<environment>, _, _, _, 1>>)
-                (baselineValueFn: FsVector<'S,'V,``parameter``> -> CodedMap<FsScalar<'S,state>>)
+                (baselineValueFn: FsVector<'S, 'V, ``parameter``> -> CodedMap<FsScalar<'S, state>>)
                 point
                 =
                 let envStream =
@@ -174,14 +180,15 @@ module Solver =
                             let v = idxTI.Item ti
                             Typed.ofScalar numericEngine.scalarBackend v))
 
-                iterateDifference numericEngine eqs timeline envStream (baselineValueFn point) point |> Paired
+                iterateDifference numericEngine eqs timeline envStream (baselineValueFn point) point
+                |> Paired
 
             let variableRunner
-                (numEngine: NumericEngine<'S,'V,'M>)
-                (eqs: CodedMap<StateEquation<'S,'V,``time index``>>)
+                (numEngine: NumericEngine<'S, 'V, 'M>)
+                (eqs: CodedMap<StateEquation<'S, 'V, ``time index``>>)
                 (timeline: float<``time index``>[]) // irregular observation times
                 (envIndex: CodedMap<TimeIndex.TimeIndex<float<environment>, _, _, _, 1>>)
-                (t0: FsVector<'S,'V,``parameter``> -> CodedMap<FsScalar<'S,state>>)
+                (t0: FsVector<'S, 'V, ``parameter``> -> CodedMap<FsScalar<'S, state>>)
                 point
                 =
 
@@ -200,7 +207,11 @@ module Solver =
                 // Return as Unpaired (times + values)
                 Unpaired(
                     timeline.[1..] |> Array.toList,
-                    outputs |> Map.map (fun _ arr -> arr |> Array.map snd |> Stats.stack1D numEngine.vectorBackend numEngine.vectorAccess)
+                    outputs
+                    |> Map.map (fun _ arr ->
+                        arr
+                        |> Array.map snd
+                        |> Stats.stack1D numEngine.vectorBackend numEngine.vectorAccess)
                 )
 
 
@@ -211,12 +222,12 @@ module Solver =
             /// The initialState is that at the baseline.
             /// Expects integration routines that include the baseline.
             let fixedRunner
-                (numericEngine: NumericEngine<'S,'V,'M>)
+                (numericEngine: NumericEngine<'S, 'V, 'M>)
                 eqs
-                (integrator: Integration.IntegrationRoutine<'S,'V,'M>)
+                (integrator: Integration.IntegrationRoutine<'S, 'V, 'M>)
                 (times: float<``time index``> array)
                 (forcings: CodedMap<TimeIndex.TimeIndex<float<environment>, _, _, _, 1>>)
-                (initialStateFn: FsVector<'S,'V,``parameter``> -> CodedMap<FsScalar<'S,state>>)
+                (initialStateFn: FsVector<'S, 'V, ``parameter``> -> CodedMap<FsScalar<'S, state>>)
                 =
 
                 let tStart, tEnd = times.[0], times.[times.Length - 1]
@@ -224,7 +235,14 @@ module Solver =
                 let timelineIntegrated = [| tStart..tStep..tEnd |]
 
                 let compiledRhs =
-                    Integration.Base.makeCompiledFunctionForIntegration numericEngine tStart tEnd tStep forcings initialStateFn eqs
+                    Integration.Base.makeCompiledFunctionForIntegration
+                        numericEngine
+                        tStart
+                        tEnd
+                        tStep
+                        forcings
+                        initialStateFn
+                        eqs
 
                 let toPureIndex (x: float<'modelTime ``time index``>) =
                     x / LanguagePrimitives.FloatWithMeasure<'modelTime> 1.
@@ -247,12 +265,12 @@ module Solver =
             /// Timeline includes baseline.
             /// Outputs exclude baseline time/state.
             let variableRunner
-                (numEngine: NumericEngine<'S,'V,'M>)
+                (numEngine: NumericEngine<'S, 'V, 'M>)
                 eqs
-                (integrator: Integration.IntegrationRoutine<'S,'V,'M>)
+                (integrator: Integration.IntegrationRoutine<'S, 'V, 'M>)
                 (times: float<``time index``> array)
                 (forcings: CodedMap<TimeIndex.TimeIndex<float<environment>, _, _, _, 1>>)
-                (initialStateFn: FsVector<'S,'V,``parameter``> -> CodedMap<FsScalar<'S,state>>)
+                (initialStateFn: FsVector<'S, 'V, ``parameter``> -> CodedMap<FsScalar<'S, state>>)
                 =
                 fun parameters ->
 
@@ -276,7 +294,11 @@ module Solver =
                                     eqs
 
                             let integrate =
-                                integrator numEngine (Typed.ofScalar numEngine.scalarBackend tStart) (Typed.ofScalar numEngine.scalarBackend tEnd) (Typed.ofScalar numEngine.scalarBackend step)
+                                integrator
+                                    numEngine
+                                    (Typed.ofScalar numEngine.scalarBackend tStart)
+                                    (Typed.ofScalar numEngine.scalarBackend tEnd)
+                                    (Typed.ofScalar numEngine.scalarBackend step)
 
                             let newTrajectory = integrate currentState (compiledRhs parameters)
 
@@ -292,7 +314,11 @@ module Solver =
                     let vars =
                         states
                         |> Array.fold (fun acc s -> acc |> Map.map (fun k vs -> s.[k] :: vs)) emptyAcc
-                        |> Map.map (fun _ scalars -> scalars |> List.rev |> Array.ofList |> Stats.stack1D numEngine.vectorBackend numEngine.vectorAccess)
+                        |> Map.map (fun _ scalars ->
+                            scalars
+                            |> List.rev
+                            |> Array.ofList
+                            |> Stats.stack1D numEngine.vectorBackend numEngine.vectorAccess)
 
                     Unpaired(times.[1..] |> Array.toList, vars)
 
@@ -363,7 +389,7 @@ module Solver =
                 if not (solverTimeline |> Array.contains t) then
                     invalidOp (sprintf "Environment variable has Exact mode but no value at solver time %A" t))
 
-        let private stateVariableKeys (models: ModelSystem.ModelForm<'S,'V,'modelTimeUnit>) =
+        let private stateVariableKeys (models: ModelSystem.ModelForm<'S, 'V, 'modelTimeUnit>) =
             match models with
             | ModelForm.DifferenceEqs eqs -> eqs |> Map.keys
             | ModelForm.DifferentialEqs eqs -> eqs |> Map.keys
@@ -371,19 +397,19 @@ module Solver =
         /// Compile a configured solver, automatically selecting the correct runner.
         /// t0 (conditioned or otherwise) is obtained automatically from the dynamic series.
         let compile
-            (numericEngine: NumericEngine<'S,'V,'M>)
+            (numericEngine: NumericEngine<'S, 'V, 'M>)
             logTo
             (dataTimeToModelTime: DateMode.Conversion.ResolutionToModelUnits<'date, 'timespan, 'modelTimeUnit>)
-            (modelEquations: ModelForm<'S,'V,'modelTimeUnit>)
+            (modelEquations: ModelForm<'S, 'V, 'modelTimeUnit>)
             engineTimeMode
             (stepType: StepType<'date>)
             (observedStates: TimeFrame.TimeFrame<float<state>, 'date, 'timeunit, 'timespan>)
-            (observedMeasuresT0: CodedMap<FsScalar<'S,state>>)
-            (hiddenStatesT0: CodedMap<FsScalar<'S,state>>)
-            (hiddenStatesT0Initialisers: CodedMap<ModelSystem.Initialiser<'S,'V,state>>)
+            (observedMeasuresT0: CodedMap<FsScalar<'S, state>>)
+            (hiddenStatesT0: CodedMap<FsScalar<'S, state>>)
+            (hiddenStatesT0Initialisers: CodedMap<ModelSystem.Initialiser<'S, 'V, state>>)
             (environment: TimeFrame.TimeFrame<float<environment>, 'date, 'timeunit, 'timespan> option)
             (interpolationModeFor: ShortCode.ShortCode -> Solver.InterpolationMode)
-            : Solver.ConfiguredSolver<'S,'V> =
+            : Solver.ConfiguredSolver<'S, 'V> =
 
             // 1. Initial setup; identify t0 and start date.
             let headSeries = (observedStates.Series |> Seq.head).Value
@@ -450,7 +476,12 @@ module Solver =
 
             // 4. Precompute a keep-mask for External mode
             let maskOutput =
-                Masking.makeMaskOutput numericEngine stepType dateMode startDate (dataTimeToModelTime >> modelTimeToIndex)
+                Masking.makeMaskOutput
+                    numericEngine
+                    stepType
+                    dateMode
+                    startDate
+                    (dataTimeToModelTime >> modelTimeToIndex)
 
             logTo <| Logging.GeneralEvent(sprintf "Solver: starting at date %A" startDate)
 
@@ -485,7 +516,11 @@ module Solver =
                     | DifferenceEqs eqs, Discrete ->
                         SolverRunners.DiscreteTime.fixedRunner numericEngine eqs fixedTimeline envIndex t0States
 
-                    | _ -> failwithf "Mismatch between time-mode and differential/difference equation form. (%A -> %A)" modelInTI engineTimeMode
+                    | _ ->
+                        failwithf
+                            "Mismatch between time-mode and differential/difference equation form. (%A -> %A)"
+                            modelInTI
+                            engineTimeMode
 
                 | Resolution.Variable ->
 
@@ -509,7 +544,7 @@ module Solver =
                         SolverRunners.DiscreteTime.variableRunner numericEngine eqs obsTimes envIndex t0States
 
                     | _ -> invalidOp "Mismatch between time-mode and differential/difference equation form."
-            
+
             // 6. Return configured solver
             fun point -> point |> runner |> maskOutput, t0States point |> Map.append observedMeasuresT0
 
@@ -519,16 +554,15 @@ module Solver =
     module Conditioning =
 
         type Resolved<'S, 'date, 'timeunit, 'timespan> =
-            { StatesHiddenForSolver: CodedMap<FsScalar<'S,state>>
+            { StatesHiddenForSolver: CodedMap<FsScalar<'S, state>>
               StatesObservedForSolver: TimeFrame.TimeFrame<float<state>, 'date, 'timeunit, 'timespan>
-              MeasuresForSolver: CodedMap<FsScalar<'S,state>>
+              MeasuresForSolver: CodedMap<FsScalar<'S, state>>
               ExogenousForSolver: option<TimeFrame.TimeFrame<float<environment>, 'date, 'timeunit, 'timespan>>
               ObservedForPairing: TimeFrame.TimeFrame<float<state>, 'date, 'timeunit, 'timespan>
               Log: string option }
 
         let internal t0FromFirstObs mkScalar (tf: TimeFrame.TimeFrame<float<state>, _, _, _>) =
-            tf.Series
-            |> Map.map (fun _ ts -> ts |> TimeSeries.head |> fst |> mkScalar)
+            tf.Series |> Map.map (fun _ ts -> ts |> TimeSeries.head |> fst |> mkScalar)
 
         let internal toEquationStatesOnly (equationKeys: seq<ShortCode.ShortCode>) data =
             data |> TimeFrame.filter equationKeys
@@ -555,7 +589,7 @@ module Solver =
                 |> Seq.toArray)
 
         let private resolveWithConditionedT0
-            (t0: CodedMap<FsScalar<'S,state>>)
+            (t0: CodedMap<FsScalar<'S, state>>)
             (observedTF: TimeFrame.TimeFrame<float<state>, 'date, 'timeunit, 'timespan>)
             (envTF: option<TimeFrame.TimeFrame<float<environment>, 'date, 'timeunit, 'timespan>>)
             equationKeys

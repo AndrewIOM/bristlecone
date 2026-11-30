@@ -9,7 +9,7 @@ module RHelper =
     open RProvider.ggplot2
     open RProvider.Abstractions
 
-    let (>!>) (plot1: RExpr) (plot2: RExpr) = R.add__gg(plot1, plot2)
+    let (>!>) (plot1: RExpr) (plot2: RExpr) = R.add__gg (plot1, plot2)
 
 
 module RealTimeTrace =
@@ -21,9 +21,9 @@ module RealTimeTrace =
     open RProvider.grDevices
     open RHelper
 
-//     R.ggplot(df, R.aes(x = R.as_symbol "x", y = R.as_symbol "y"))
-// ++ R.geom__point() 
-// |> RExpr.printToString
+    //     R.ggplot(df, R.aes(x = R.as_symbol "x", y = R.as_symbol "y"))
+    // ++ R.geom__point()
+    // |> RExpr.printToString
 
 
     let decompose (state: ModelFitState) =
@@ -52,10 +52,9 @@ module RealTimeTrace =
     let facetedTrace data =
         let df = data |> Map.toList |> convertToDataFrame
 
-        R.ggplot [
-            "data", box df
-            "mapping", box (R.aes__string (x = "Iteration", y = "Value"))
-        ]
+        R.ggplot
+            [ "data", box df
+              "mapping", box (R.aes__string (x = "Iteration", y = "Value")) ]
         >!> R.geom__line (R.aes__string [ "color", "ChainId" ])
         >!> R.facet__grid [ "facets", "Parameter~."; "scales", "free" ]
 

@@ -70,46 +70,40 @@ module Parameter =
         open Bristlecone.Numerics
         open Bristlecone.Numerics.Typed
 
-        type OptimSpaceTransform<'S,[<Measure>] 'space> =
-            { Forward: FsScalar<'S,'space> -> FsScalar<'S,``parameter``>
-              Inverse: FsScalar<'S,``parameter``> -> FsScalar<'S,'space> }
+        type OptimSpaceTransform<'S, [<Measure>] 'space> =
+            { Forward: FsScalar<'S, 'space> -> FsScalar<'S, ``parameter``>
+              Inverse: FsScalar<'S, ``parameter``> -> FsScalar<'S, 'space> }
 
         /// Detached/bounded mode: identity mapping regardless of constraint.
-        let scalarTransformOptimSpace: OptimSpaceTransform<'S,``optim-space``> =
-            { Forward =
-                fun (z: FsScalar<'S,``optim-space``>) -> z |> Scalar.retype
-              Inverse =
-                fun (x: FsScalar<'S,``parameter``>) -> x |> Scalar.retype }
+        let scalarTransformOptimSpace: OptimSpaceTransform<'S, ``optim-space``> =
+            { Forward = fun (z: FsScalar<'S, ``optim-space``>) -> z |> Scalar.retype
+              Inverse = fun (x: FsScalar<'S, ``parameter``>) -> x |> Scalar.retype }
 
         // Transformed mode: apply constraint transforms
         let scalarTransformOptimSpaceTransformed
             backend
             (cons: Constraint<parameter>)
-            : OptimSpaceTransform<'S,``optim-space-transformed``> =
+            : OptimSpaceTransform<'S, ``optim-space-transformed``> =
             match cons with
             | Constraint.Unconstrained ->
-                { Forward =
-                    fun (z: FsScalar<'S,``optim-space-transformed``>) -> z |> Scalar.retype
-                  Inverse =
-                    fun (x: FsScalar<'S,``parameter``>) -> x |> Scalar.retype }
+                { Forward = fun (z: FsScalar<'S, ``optim-space-transformed``>) -> z |> Scalar.retype
+                  Inverse = fun (x: FsScalar<'S, ``parameter``>) -> x |> Scalar.retype }
             | Constraint.PositiveOnly ->
                 { Forward =
-                    fun (z: FsScalar<'S,``optim-space-transformed``>) ->
+                    fun (z: FsScalar<'S, ``optim-space-transformed``>) ->
                         z |> Scalar.retype |> Scalar.exp |> Scalar.retype
-                  Inverse =
-                    fun (x: FsScalar<'S,``parameter``>) ->
-                        x |> Scalar.log |> Scalar.retype }
+                  Inverse = fun (x: FsScalar<'S, ``parameter``>) -> x |> Scalar.log |> Scalar.retype }
             | Constraint.Bounded(low, hi) ->
                 let lowT = Typed.ofScalar backend low
                 let hiT = Typed.ofScalar backend hi
                 let one = Typed.ofScalar backend 1.
 
                 { Forward =
-                    fun (z: FsScalar<'S,``optim-space-transformed``>) ->
+                    fun (z: FsScalar<'S, ``optim-space-transformed``>) ->
                         let sigma = Scalar.sigmoid (Scalar.retype z)
                         lowT + (hiT - lowT) * sigma
                   Inverse =
-                    fun (x: FsScalar<'S,``parameter``>) ->
+                    fun (x: FsScalar<'S, ``parameter``>) ->
                         let sigma = (x - lowT) / (hiT - lowT)
                         let z = Scalar.log (sigma / (one - sigma))
                         z |> Scalar.retype }
@@ -195,12 +189,12 @@ module Parameter =
 
             Pool updated
 
-        let toVectorWithKeysReal (eng:NumericEngine<'S,'V,'M>) (Pool p) : ShortCode.ShortCode[] * FsVector<'S,'V,``parameter``> =
+        let toVectorWithKeysReal
+            (eng: NumericEngine<'S, 'V, 'M>)
+            (Pool p)
+            : ShortCode.ShortCode[] * FsVector<'S, 'V, ``parameter``> =
             let keys, scalars =
-                p
-                |> Map.toList
-                |> List.map (fun (sc, ap) -> sc, ap.ToReal())
-                |> List.unzip
+                p |> Map.toList |> List.map (fun (sc, ap) -> sc, ap.ToReal()) |> List.unzip
 
             let vec =
                 scalars
@@ -211,27 +205,25 @@ module Parameter =
             keys |> List.toArray, vec
 
         let toArrayReal (Pool p) =
-            p
-            |> Map.toList
-            |> List.map (fun (sc, ap) -> sc, ap.ToReal())
+            p |> Map.toList |> List.map (fun (sc, ap) -> sc, ap.ToReal())
 
 
-        type CompiledTransforms<'S,'V,[<Measure>] 'space> =
+        type CompiledTransforms<'S, 'V, [<Measure>] 'space> =
             { Keys: ShortCode.ShortCode[]
               IndexByName: Map<string, int>
-              Forward: FsVector<'S,'V,'space> -> FsVector<'S,'V,``parameter``>
-              Inverse: FsVector<'S,'V,``parameter``> -> FsVector<'S,'V,'space>
-              ScalarTransforms: ParameterTransforms.OptimSpaceTransform<'S,'space>[]
+              Forward: FsVector<'S, 'V, 'space> -> FsVector<'S, 'V, ``parameter``>
+              Inverse: FsVector<'S, 'V, ``parameter``> -> FsVector<'S, 'V, 'space>
+              ScalarTransforms: ParameterTransforms.OptimSpaceTransform<'S, 'space>[]
               IsBounded: bool }
 
         /// Compiles forward and inverse transformations between parameter-space (real units)
         /// and optimisation space.
-        let internal compileTransformsWith<'S,'V,'M,[<Measure>] 'space>
-            (numEngine: NumericEngine<'S,'V,'M>)
-            (mkScalar: Constraint<parameter> -> ParameterTransforms.OptimSpaceTransform<'S,'space>)
+        let internal compileTransformsWith<'S, 'V, 'M, [<Measure>] 'space>
+            (numEngine: NumericEngine<'S, 'V, 'M>)
+            (mkScalar: Constraint<parameter> -> ParameterTransforms.OptimSpaceTransform<'S, 'space>)
             isBounded
             (Pool p)
-            : CompiledTransforms<'S,'V,'space> =
+            : CompiledTransforms<'S, 'V, 'space> =
 
             let entries = p |> Map.toList
             let keys = entries |> List.map fst |> List.toArray
@@ -242,14 +234,14 @@ module Parameter =
                 |> List.map (fun (_, ap) -> mkScalar (ap.GetConstraint()))
                 |> List.toArray
 
-            let forwardVec (thetaOpt: FsVector<'S,'V,'space>) =
+            let forwardVec (thetaOpt: FsVector<'S, 'V, 'space>) =
                 trans
                 |> Array.mapi (fun i t ->
                     let zi = Vector.itemAt numEngine.scalarBackend i thetaOpt
                     t.Forward zi)
                 |> Stats.stack1D numEngine.vectorBackend numEngine.vectorAccess
 
-            let inverseVec (thetaReal: FsVector<'S,'V,``parameter``>) =
+            let inverseVec (thetaReal: FsVector<'S, 'V, ``parameter``>) =
                 trans
                 |> Array.mapi (fun i t ->
                     let xi = Vector.itemAt numEngine.scalarBackend i thetaReal
@@ -264,25 +256,29 @@ module Parameter =
               IsBounded = isBounded }
 
         let internal compileTransformsBounded numEngine (pool: ParameterPool) =
-            compileTransformsWith<'S,'V,'M,``optim-space``> numEngine (fun _ -> ParameterTransforms.scalarTransformOptimSpace) true pool
+            compileTransformsWith<'S, 'V, 'M, ``optim-space``>
+                numEngine
+                (fun _ -> ParameterTransforms.scalarTransformOptimSpace)
+                true
+                pool
 
         let internal compileTransformsTransformed numEngine (pool: ParameterPool) =
-            compileTransformsWith<'S,'V,'M,``optim-space-transformed``>
+            compileTransformsWith<'S, 'V, 'M, ``optim-space-transformed``>
                 numEngine
                 (ParameterTransforms.scalarTransformOptimSpaceTransformed numEngine.scalarBackend)
                 false
                 pool
 
 
-        type OptimiserConfig<'S,'V,[<Measure>] 'space> =
+        type OptimiserConfig<'S, 'V, [<Measure>] 'space> =
             { Domain: (float<'space> * float<'space> * Constraint<'space>)[]
-              Compiled: CompiledTransforms<'S,'V,'space> }
+              Compiled: CompiledTransforms<'S, 'V, 'space> }
 
         /// Transform the units of a constraint from parameter (real) units into
         /// optimisation space units.
-        let internal transformConstraint<'S,[<Measure>] 'space>
+        let internal transformConstraint<'S, [<Measure>] 'space>
             backend
-            (inv: FsScalar<'S,parameter> -> FsScalar<'S,'space>)
+            (inv: FsScalar<'S, parameter> -> FsScalar<'S, 'space>)
             (cons: Constraint<parameter>)
             =
             let invF f =
@@ -295,9 +291,9 @@ module Parameter =
 
         /// Builds a Domain array from the starting bounds in the pool,
         /// mapping them into optimiser space using the per-parameter scalar transforms.
-        let internal buildDomainFromBounds<'S,'V,[<Measure>] 'space>
+        let internal buildDomainFromBounds<'S, 'V, [<Measure>] 'space>
             backend
-            (compiled: CompiledTransforms<'S,'V,'space>)
+            (compiled: CompiledTransforms<'S, 'V, 'space>)
             (pool: ParameterPool)
             : (float<'space> * float<'space> * Constraint<'space>)[] =
 
@@ -326,7 +322,7 @@ module Parameter =
 
         /// Make a configuration for an optimiser that handles
         /// unit transforms to bounded optimisation space.
-        let toOptimiserConfigBounded numEngine (pool: ParameterPool) : OptimiserConfig<'S,'V,``optim-space``> =
+        let toOptimiserConfigBounded numEngine (pool: ParameterPool) : OptimiserConfig<'S, 'V, ``optim-space``> =
             let compiled = compileTransformsBounded numEngine pool
             let domainArray = buildDomainFromBounds numEngine.scalarBackend compiled pool
 
@@ -336,7 +332,10 @@ module Parameter =
         /// Make a configuration for an optimiser that handles
         /// unit transforms to unbounded optimisation space.
         /// Transforms are applied where applicable.
-        let toOptimiserConfigTransformed numEngine (pool: ParameterPool) : OptimiserConfig<'S,'V,``optim-space-transformed``> =
+        let toOptimiserConfigTransformed
+            numEngine
+            (pool: ParameterPool)
+            : OptimiserConfig<'S, 'V, ``optim-space-transformed``> =
             let compiled = compileTransformsTransformed numEngine pool
             let domainArray = buildDomainFromBounds numEngine.scalarBackend compiled pool
 
