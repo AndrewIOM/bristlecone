@@ -295,8 +295,9 @@ module EstimationEngine =
           InterpolationPerVariable: CodedMap<Solver.InterpolationMode>
           Random: Random }
 
-    type SimulationEngine<'date, 'timespan, [<Measure>] 'modelTimeUnit> = {
-        TimeHandling: TimeMode
+    type SimulationEngine<'date, 'timespan, [<Measure>] 'modelTimeUnit,'S,'V,'M> = {
+        NumEngine: Numerics.NumericEngine<'S,'V,'M>
+        TimeHandling: TimeMode<'S,'V,'M>
         LogTo: WriteOut
         Random: Random
         ResolutionToModelUnits: DateMode.Conversion.ResolutionToModelUnits<'date, 'timespan, 'modelTimeUnit>

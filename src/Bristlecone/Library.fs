@@ -49,7 +49,7 @@ module Bristlecone =
     /// <typeparam name="'a"></typeparam>
     /// <typeparam name="'b"></typeparam>
     /// <returns></returns>
-    let withOutput out (engine: EstimationEngine<'date,'timespan,'modelTimeUnit,'state>) = { engine with LogTo = out }
+    let withOutput out (engine: EstimationEngine<'S,'V,'M,'date,'timespan,'modelTimeUnit,'state,'space>) = { engine with LogTo = out }
 
     let withTimeConversion<'S,'V,'M,'d, 'd2, 'timespan, 'timespan2, [<Measure>] 'modelTimeUnit, 'o1, [<Measure>] 'o2, [<Measure>] 'u, [<Measure>] 'optimSpace>
         (fn: DateMode.Conversion.ResolutionToModelUnits<'d2, 'timespan2, 'modelTimeUnit>)
@@ -73,12 +73,12 @@ module Bristlecone =
 
     /// Use a mersenne twister random number generator
     /// with a specific seed.
-    let withSeed seed (engine: EstimationEngine<'date,'timespan,'modelTimeUnit,'state>) =
+    let withSeed seed (engine: EstimationEngine<'S,'V,'M,'date,'timespan,'modelTimeUnit,'state,'space>) =
         { engine with
             Random = MathNet.Numerics.Random.MersenneTwister(seed, true) }
 
     /// Use a custom integration method
-    let withContinuousTime t (engine: EstimationEngine<'date,'timespan,'modelTimeUnit,'state>) =
+    let withContinuousTime t (engine: EstimationEngine<'S,'V,'M,'date,'timespan,'modelTimeUnit,'state,'space>) =
         { engine with
             TimeHandling = Continuous t }
 
@@ -386,6 +386,10 @@ module Bristlecone =
 
             let obsTimes = conditioned.ObservedForPairing |> TimeFrame.dates
 
+            engine.LogTo <| GeneralEvent(sprintf "Observation times: %A." obsTimes)
+
+            let constants = Scalar.constants engine.Backend
+
             let objective =
                 Objective.create
                     engine.Backend.scalarBackend
@@ -481,8 +485,8 @@ module Bristlecone =
     /// one time increment.
     /// If unestimated, draws parameters from the distribution.
     let simulate
-        (simulationEngine: SimulationEngine<'date,'timespan,'modelUnit>)
-        (model: ModelSystem<'modelUnit>)
+        (simulationEngine: SimulationEngine<'date,'timespan,'modelUnit,'S,'V,'M>)
+        (model: ModelSystem<'S,'V,'modelUnit>)
         (startDate: 'date)
         (envData: TimeFrame.TimeFrame<float<``environment``>, 'date, 'timeunit, 'timespan> option)
         =
@@ -490,10 +494,10 @@ module Bristlecone =
         // Parameters are assumed to be unestimated.
         let paramValues =
             model.Parameters
-            |> Parameter.Pool.toOptimiserConfigBounded
+            |> Parameter.Pool.toOptimiserConfigBounded simulationEngine.NumEngine
             |> fun o -> o.Domain
             |> Array.map(fun (mi,ma,_) -> mi * 1.<``parameter``/``optim-space``>) // TODO Somehow sample from domain.
-            |> Tensors.Typed.ofVector
+            |> Numerics.Typed.ofVector simulationEngine.NumEngine.vectorBackend simulationEngine.NumEngine.vectorAccess
 
         // Simulations run on model time = internal time index
         let factorToIndex = LanguagePrimitives.FloatWithMeasure<'modelUnit/``time index``> 1.
@@ -529,19 +533,19 @@ module Bristlecone =
             match simulationEngine.TimeHandling with
             | Discrete -> 
                 match eqs with
-                | DifferenceEqs (eqs: CodedMap<StateEquation<``time index``>>) ->
+                | DifferenceEqs (eqs: CodedMap<StateEquation<'S,'V,``time index``>>) ->
                     fun state (t:float<'modelUnit>) ->
                         // t = time of current state in units since baseline (i.e. 0 for first step).
                         // This is so the environment can be looked up, and t is correct if used.
 
                         let tIndex : float<``time index``> = t * factorFromIndex
-                        let tEnv = envIndex |> Map.map(fun _ ts -> ts.Item tIndex |> Tensors.Typed.ofScalar)
+                        let tEnv = envIndex |> Map.map(fun _ ts -> ts.Item tIndex |> Numerics.Typed.ofScalar simulationEngine.NumEngine.scalarBackend)
                         let result =
                             Solver.SolverRunners.DiscreteTime.stepOnce
                                 eqs
                                 paramValues
                                 tEnv
-                                (t * factorFromIndex |> Tensors.Typed.ofScalar)
+                                (t * factorFromIndex |> Numerics.Typed.ofScalar simulationEngine.NumEngine.scalarBackend)
                                 state
                         // TODO Add measures here.
                         result, t + LanguagePrimitives.FloatWithMeasure<'modelTime> 1.
@@ -558,6 +562,7 @@ module Bristlecone =
 
                         let output =
                             Solver.SolverRunners.DifferentialTime.fixedRunner
+                                simulationEngine.NumEngine
                                 eqs
                                 i
                                 timeline
@@ -565,16 +570,18 @@ module Bristlecone =
                                 (fun _ -> state)
                                 paramValues
 
+                        let constants = Scalar.constants simulationEngine.NumEngine
+
                         match output with
                         | Solver.Paired p ->
-                            let r = p |> Map.map (fun _ series -> series |> Array.map snd |> Tensors.Typed.stack1D)
-                            let measured = Objective.measure model.Measures paramValues r state
-                            let lastState = measured |> Map.map(fun _ v -> v |> Tensors.Typed.itemAt (Tensors.Typed.length v - 1))
+                            let r = p |> Map.map (fun _ series -> series |> Array.map snd |> Vector.ofArray simulationEngine.NumEngine.vectorBackend simulationEngine.NumEngine.vectorAccess)
+                            let measured = Objective.measure model.Measures paramValues r state (constants.invalid |> Scalar.retype)
+                            let lastState = measured |> Map.map(fun _ v -> v |> Vector.itemAt simulationEngine.NumEngine.scalarBackend (Vector.length v - 1))
                             lastState, newTime
                         
                         | Solver.Unpaired (t,p) ->
-                            let measured = Objective.measure model.Measures paramValues p state
-                            let lastState = measured |> Map.map(fun _ v -> v |> Tensors.Typed.itemAt (Tensors.Typed.length v - 1))
+                            let measured = Objective.measure model.Measures paramValues p state (constants.invalid |> Scalar.retype)
+                            let lastState = measured |> Map.map(fun _ v -> v |> Vector.itemAt simulationEngine.NumEngine.scalarBackend (Vector.length v - 1))
                             lastState, newTime
 
                 | _ -> failwith "Mismatch of engine vs model time mode (differential vs discrete time)."
@@ -585,8 +592,8 @@ module Bristlecone =
     let simulateAll
         (endTime: float<'modelUnit>)
         initialState
-        (simulationEngine: SimulationEngine<'date,'timespan,'modelUnit>)
-        (model: ModelSystem<'modelUnit>)
+        (simulationEngine: SimulationEngine<'date,'timespan,'modelUnit,'S,'V,'M>)
+        (model: ModelSystem<'S,'V,'modelUnit>)
         (startDate: 'date)
         (envData: TimeFrame.TimeFrame<float<``environment``>, 'date, 'timeunit, 'timespan> option) =
         

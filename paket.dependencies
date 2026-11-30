@@ -7,7 +7,7 @@ storage: none
 
 nuget FSharp.Core ~> 8 redirects: force
 nuget FSharp.Data
-nuget FsDiff 1.0.0-beta1
+nuget FsDiff 1.0.0-beta2
 nuget MathNet.Numerics
 nuget MathNet.Numerics.FSharp
 nuget RProvider 3.0.0

@@ -44,12 +44,12 @@ module TestModels =
         let X = state "X"
         let Y = state "dummy"
         let temp = environment "Temp"
-        let dummy = parameter "a" NoConstraints 0.01 0.02
+        let a = parameter "a" NoConstraints 0.01 0.02
         Model.empty
         |> Model.addRateEquation X (Environment temp)   // derivative of X is just the env forcing
-        |> Model.addRateEquation Y (P dummy)
-        |> Model.estimateParameter dummy
-        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares Config.defaultNumEngine [ Require.state X ])
+        |> Model.addRateEquation Y (P a)
+        |> Model.estimateParameter a
+        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares Config.defaultNumEngine [ Require.state X; Require.state Y ])
         |> Model.compile
 
     let tempDrivenModelDiscrete () =
@@ -61,7 +61,7 @@ module TestModels =
         |> Model.addDiscreteEquation X (Environment temp)   // derivative of X is just the env forcing
         |> Model.addDiscreteEquation Y (P dummy)
         |> Model.estimateParameter dummy
-        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares Config.defaultNumEngine [ Require.state X ])
+        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares Config.defaultNumEngine [ Require.state X; Require.state Y ])
         |> Model.compile
 
     let diffSingleEnv (dynCode:ShortCode.ShortCode) (envCode:ShortCode.ShortCode) =
@@ -73,7 +73,7 @@ module TestModels =
         |> Model.addRateEquation X (Environment temp)   // derivative of X is just the env forcing
         |> Model.addRateEquation Y (P dummy)
         |> Model.estimateParameter dummy
-        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares Config.defaultNumEngine [ Require.state X ])
+        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares Config.defaultNumEngine [ Require.state X; Require.state Y ])
         |> Model.compile
 
 
@@ -181,7 +181,7 @@ module ``Fit`` =
                     [ startDate .. startDate + steps ]
                     |> List.map(fun y -> float y, DatingMethods.Annual (y * 1<year>))
                     |> TimeSeries.fromObservations DateMode.annualDateMode
-                let data = Map.ofList [ envCode, env; dynCode, obs ]
+                let data = Map.ofList [ envCode, env; dynCode, obs; (Bristlecone.Language.state "dummy").Code, obs ]
                 // Test engine / settings:
                 let engine = defaultEngine() |> Bristlecone.withTimeConversion DateMode.Conversion.Annual.toYears
                 let model = TestModels.diffSingleEnv dynCode envCode
@@ -307,6 +307,7 @@ module ``Fit`` =
                     Map.ofList [
                         (ShortCode.create "Temp").Value, env
                         (ShortCode.create "X").Value, obs
+                        (ShortCode.create "dummy").Value, obs
                     ]
 
                 let engineLower =
@@ -336,6 +337,7 @@ module Simulate =
     open Bristlecone.EstimationEngine
 
     let simulationEngine = {
+        NumEngine = Config.defaultNumEngine
         TimeHandling = Continuous Integration.RungeKutta.rk4
         LogTo = ignore
         Random = MathNet.Numerics.Random.MersenneTwister true
@@ -357,14 +359,14 @@ module Simulate =
                 let y = code "Y" |> Option.get
                 let t0 =
                     Map.ofList [
-                        x, 0.5<ModelSystem.state> |> Tensors.Typed.ofScalar
-                        y, 0.5<ModelSystem.state> |> Tensors.Typed.ofScalar ]
+                        x, 0.5<ModelSystem.state> |> Config.defaultOfScalar
+                        y, 0.5<ModelSystem.state> |> Config.defaultOfScalar ]
 
                 let result = Bristlecone.simulateAll endTime t0 simulationEngine model startDate None
                 let expectedTimeline = [ 1.<month> .. 1.<month> .. 12.<month> ]
 
                 Expect.hasLength result 12 "Expected 12 months"
                 Expect.equal (List.map snd result) expectedTimeline "Expected single-month stepping"
-                Config.floatEqualTol Accuracy.high (result.Head |> fst |> Map.find x |> Tensors.Typed.toFloatScalar) 1.0<ModelSystem.state> "t1 value was not expected"
+                Config.floatEqualTol Accuracy.high (result.Head |> fst |> Map.find x |> Numerics.Typed.Scalar.toFloat) 1.0<ModelSystem.state> "t1 value was not expected"
 
         ]

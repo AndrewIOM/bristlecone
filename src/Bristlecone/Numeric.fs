@@ -580,12 +580,7 @@ module Backends =
             let div v1 v2 : DV = elementwiseOp (/) v1 v2
             let mul v1 v2 : DV = elementwiseOp (*) v1 v2
 
-            let private primalOf (scalar: D) : float =
-                match scalar with
-                | D n -> n
-
-                | DF(p, _, _) -> match p with | D n -> n | _ -> 0.
-                | DR(p, _, _, _, _) -> match p with | D n -> n | _ -> 0.
+            let private primalOf (scalar: D) : float = scalar.Value
 
             let isNan (v: DV) : DV =
                 v.ToArray()
@@ -647,11 +642,7 @@ module Backends =
                 let resultGrid = Array2D.init rows cols (fun r c -> op arr1.[r, c] arr2.[r, c])
                 DM.ofArray2D resultGrid
 
-            let internal primalOf (scalar: D) : float =
-                match scalar with
-                | D n -> n
-                | DF(p, _, _) -> match p with | D n -> n | _ -> 0.0
-                | DR(p, _, _, _, _) -> match p with | D n -> n | _ -> 0.0
+            let internal primalOf (scalar: D) : float = scalar.Value
 
             let unaryMask (pred: D -> bool) (m: DM) : DM =
                 let arr = m |> DM.toArray2D

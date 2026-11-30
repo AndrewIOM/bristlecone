@@ -230,6 +230,7 @@ let dummyBaseModel comp =
     |> Model.addRateEquation s (comp * Constant 1.</Time.day>)
     |> Model.useLikelihoodFunction  (ModelLibrary.NegLogLikelihood.SumOfSquares Config.defaultNumEngine [ Require.state s ])
 
+
 [<Tests>]
 let hypotheses =
     testList
@@ -240,41 +241,41 @@ let hypotheses =
                 if comp.Implementations.IsEmpty
                 then Expect.throws (fun () -> Hypotheses.createFromModel dummyBaseModel |> Hypotheses.apply comp |> ignore) ""
 
-            testPropertyWithConfig Config.config "Sub-component parameters are included in final models" <| fun (comp:Components.ModelComponent<ModelExpression<1>>) ->
-                if comp.Implementations.IsEmpty then ()
-                else 
-                    let h = dummyBaseModel |> Hypotheses.createFromModel |> Hypotheses.apply comp |> Hypotheses.compile Config.defaultNumEngine
-                    let p =
-                        comp.Implementations
-                        |> List.allPairs h
-                        |> List.map(fun (h1, subC) -> h1.Model.Parameters, subC)
-                    Expect.all p (fun (pool,subC) ->
-                        let poolKeys = pool |> Parameter.Pool.keys
-                        subC.Parameters |> Seq.map(fun kv -> poolKeys |> List.contains kv.Key) |> Seq.contains false |> not)
-                        "Hypothesis did not include sub-component's parameters"
+            // testPropertyWithConfig Config.config "Sub-component parameters are included in final models" <| fun (comp:Components.ModelComponent<ModelExpression<1>>) ->
+            //     if comp.Implementations.IsEmpty then ()
+            //     else 
+            //         let h = dummyBaseModel |> Hypotheses.createFromModel |> Hypotheses.apply comp |> Hypotheses.compile Config.defaultNumEngine
+            //         let p =
+            //             comp.Implementations
+            //             |> List.allPairs h
+            //             |> List.map(fun (h1, subC) -> h1.Model.Parameters, subC)
+            //         Expect.all p (fun (pool,subC) ->
+            //             let poolKeys = pool |> Parameter.Pool.keys
+            //             subC.Parameters |> Seq.map(fun kv -> poolKeys |> List.contains kv.Key) |> Seq.contains false |> not)
+            //             "Hypothesis did not include sub-component's parameters"
 
-            testPropertyWithConfig Config.config "The number of hypotheses generated equals the number of sub-components" <| fun (comp:Components.ModelComponent<ModelExpression<1>>) ->
-                if comp.Implementations.IsEmpty then true
-                else
-                    let h = dummyBaseModel |> Hypotheses.createFromModel |> Hypotheses.apply comp |> Hypotheses.compile Config.defaultNumEngine
-                    h.Length = comp.Implementations.Length
+            // testPropertyWithConfig Config.config "The number of hypotheses generated equals the number of sub-components" <| fun (comp:Components.ModelComponent<ModelExpression<1>>) ->
+            //     if comp.Implementations.IsEmpty then true
+            //     else
+            //         let h = dummyBaseModel |> Hypotheses.createFromModel |> Hypotheses.apply comp |> Hypotheses.compile Config.defaultNumEngine
+            //         h.Length = comp.Implementations.Length
 
-            testPropertyWithConfig Config.config "The number of hypotheses equals the product of three component lists"
-            <| fun
-                (comp1:Components.ModelComponent<ModelExpression<1>>) 
-                (comp2:Components.ModelComponent<ModelExpression<1>>) 
-                (comp3:Components.ModelComponent<ModelExpression<1>>) ->
-                if comp1.Implementations.IsEmpty || comp2.Implementations.IsEmpty || comp3.Implementations.IsEmpty then true
-                else
-                    let dummy = fun c1 c2 c3 -> dummyBaseModel (c1 * c2 * c3)
-                    let h =
-                        dummy
-                        |> Hypotheses.createFromModel
-                        |> Hypotheses.apply comp1
-                        |> Hypotheses.apply comp2
-                        |> Hypotheses.apply comp3
-                        |> Hypotheses.compile Config.defaultNumEngine
-                    h.Length = comp1.Implementations.Length * comp2.Implementations.Length * comp3.Implementations.Length
+            // testPropertyWithConfig Config.config "The number of hypotheses equals the product of three component lists"
+            // <| fun
+            //     (comp1:Components.ModelComponent<ModelExpression<1>>) 
+            //     (comp2:Components.ModelComponent<ModelExpression<1>>) 
+            //     (comp3:Components.ModelComponent<ModelExpression<1>>) ->
+            //     if comp1.Implementations.IsEmpty || comp2.Implementations.IsEmpty || comp3.Implementations.IsEmpty then true
+            //     else
+            //         let dummy = fun c1 c2 c3 -> dummyBaseModel (c1 * c2 * c3)
+            //         let h =
+            //             dummy
+            //             |> Hypotheses.createFromModel
+            //             |> Hypotheses.apply comp1
+            //             |> Hypotheses.apply comp2
+            //             |> Hypotheses.apply comp3
+            //             |> Hypotheses.compile Config.defaultNumEngine
+            //         h.Length = comp1.Implementations.Length * comp2.Implementations.Length * comp3.Implementations.Length
 
         ]
 

@@ -482,6 +482,12 @@ module Language =
                     maxIter
             @>
 
+        /// Reflection occurs if a backend function is used directly in the
+        /// quotation bulder below. This is an applier to avoid reflection,
+        /// if the fn is defined outside of the 
+        let apply2 (fnExpr: Expr<'a -> 'b -> 'c>) (a: Expr<'a>) (b: Expr<'b>) : Expr<'c> =
+            Expr.Application(Expr.Application(fnExpr, a), b) |> Expr.Cast<'c>
+
         /// Compiles a model expression into a quoted function, which
         /// runs on the dimensions of the container type 'C. For example,
         /// if 'C is a vector, the function runs vectorised within the selected
@@ -501,7 +507,9 @@ module Language =
             let build : ModelExpression<'u> -> Expr<'C> = buildQuotationCore shouldCache cache backend inverseFn requiresGradients context symbols batchLength
             let withCache expr mk = Caching.apply cache shouldCache expr mk
 
-            let promote (scalarExpr: Expr<'S>) : Expr<'C> = <@ backend.promote %scalarExpr batchLength @>
+            let promoteExpr = <@ backend.promote @>
+            let batchExpr = <@ batchLength @>
+            let promote (scalarExpr: Expr<'S>) : Expr<'C> = apply2 promoteExpr scalarExpr batchExpr
 
             match expr with
             | ME(Constant n) ->
@@ -526,7 +534,7 @@ module Language =
 
             | ME(Divide(l, r)) -> withCache expr (fun () -> (build (ME l), build (ME r)) |> fun (l,r) -> <@ backend.div %l %r @>)
 
-            | ME(Sqrt x) -> withCache expr (fun () -> ops.sqrt (build (ME x)))
+            | ME(Sqrt x) -> withCache expr (fun () -> (build (ME x)) |> fun e -> <@ backend.sqrt %e @>)
 
             | ME(Power(l, r)) -> withCache expr (fun () -> (build (ME l), build (ME r)) |> fun (l,r) -> <@ backend.pow %l %r @>)
 
@@ -664,24 +672,14 @@ module Language =
 
             full
 
+        let getEnvironment eVar name : Expr<'S> =
+            let key =
+                match name |> ShortCode.create with
+                | Some k -> k
+                | None -> failwithf "'%s' is not a valid environment key name" name
+            let eExpr = Expr.Var eVar |> Expr.Cast<CodedMap<FsScalar<'S, ModelSystem.``environment``>>>
+            <@ Scalar.toRaw (Map.find key %eExpr) @>
 
-        let getEnvironment eVar name =
-            <@
-                let map = %%Expr.Var eVar: CodedMap<FsScalar<'S,ModelSystem.``environment``>>
-
-                map
-                |> Map.tryFindBy (fun k -> k.Value = name)
-                |> fun o ->
-                    match o with
-                    | Some o -> o |> Scalar.toRaw
-                    | None -> failwithf "State / environment %s was not available. Available: %A" name map.Keys
-            @>
-
-        // // Initialisers are time-invariant (t = initial), but can access the current exogeneous
-        // // environment and observed states at the initial time.
-
-        let private toLambda4 v1 v2 v3 v4 body =
-            Expr.Lambda(v1, Expr.Lambda(v2, Expr.Lambda(v3, Expr.Lambda(v4, body))))
 
         /// Compile a rate-based (e.g. ODE) model expression into an internal
         /// `RateEquation` for use in model-fitting.
@@ -720,10 +718,20 @@ module Language =
             let core: Expr<'S> = buildQuotationCached backend ctx inverseFn Map.empty exprNoUnit
 
             // Convert from 'stateUnit/'timeUnit to internal state/'timeUnit
-            <@ %core |> Scalar.ofRaw backend |> Scalar.retype<'S,1,ModelSystem.state/'timeUnit> @> // Retype unit onto solution here
-            |> toLambda4 pVar eVar tVar xVar
-            |> LeafExpressionConverter.EvaluateQuotation
-            |> unbox<ModelSystem.RateEquation<'S,'V,'timeUnit>>
+            let body = <@ %core |> Scalar.ofRaw backend |> Scalar.retype<'S,1,ModelSystem.state/'timeUnit> @>
+            let funcType = typedefof<System.Func<_,_,_,_,_>>.MakeGenericType [| pVar.Type; eVar.Type; tVar.Type; xVar.Type; body.Type |]
+
+            let compiled =
+                Expr.NewDelegate(funcType, [ pVar; eVar; tVar; xVar ], body)
+                |> LeafExpressionConverter.EvaluateQuotation
+                |> unbox<System.Func<
+                        FsVector<'S,'V,``parameter``>,
+                        CodedMap<FsScalar<'S,ModelSystem.``environment``>>,
+                        FsScalar<'S,'timeUnit>,
+                        FsScalar<'S,ModelSystem.state>,
+                        FsScalar<'S,ModelSystem.state/'timeUnit>>>
+
+            fun pars env t state -> compiled.Invoke(pars, env, t, state)
 
         let compileDiscrete<[<Measure>] 'timeUnit, [<Measure>] 'stateUnit, 'S,'V>
             (backend: NumericBackend<'S,'S>)
@@ -758,10 +766,20 @@ module Language =
             let exprNoUnit = expr |> fun (ME expr) -> expr |> ME
             let core: Expr<'S> = buildQuotationCached backend discreteContext inverseFn Map.empty exprNoUnit
 
-            <@ %core |> Scalar.ofRaw backend |> Scalar.retype<'S,1, ModelSystem.state> @> // Retype unit back here
-            |> toLambda4 pVar eVar tVar xVar
-            |> LeafExpressionConverter.EvaluateQuotation
-            |> unbox<ModelSystem.StateEquation<'S,'V,'timeUnit>>
+            let coreExpr = <@ %core |> Scalar.ofRaw backend |> Scalar.retype<'S,1, ModelSystem.state> @> // Retype unit back here
+            let funcType = typedefof<System.Func<_,_,_,_,_>>.MakeGenericType [| pVar.Type; eVar.Type; tVar.Type; xVar.Type; coreExpr.Type |]
+            let compiled =
+                Expr.NewDelegate(funcType, [pVar; eVar; tVar; xVar], coreExpr)
+                |> LeafExpressionConverter.EvaluateQuotation
+                |> unbox<System.Func<
+                        FsVector<'S,'V,``parameter``>,
+                        CodedMap<FsScalar<'S,ModelSystem.``environment``>>,
+                        FsScalar<'S,'timeUnit>,
+                        FsScalar<'S,ModelSystem.state>,
+                        FsScalar<'S,ModelSystem.state>>>
+
+            fun pars env t state -> compiled.Invoke(pars, env, t, state)
+
 
         // // TODO
         // let compileSimple<[<Measure>] 'u, 'S,'V> (backend: NumericBackend<'S,'S>) (expr: ModelExpression<'u>) : float<'u> =
@@ -809,7 +827,7 @@ module Language =
                     <@
                         let states = %%Expr.Var statesVar: CodedMap<FsVector<'S,'V,ModelSystem.state>>
                         let vec = states |> Map.tryFindBy (fun n -> n.Value = name) |> Option.get
-                        Vector.itemAt backend ((%%Expr.Var tIdxVar: int) + Units.removeUnitFromInt 0) vec
+                        Vector.itemAt backend ((%%Expr.Var tIdxVar: int) + Units.removeUnitFromInt t) vec
                         |> Scalar.toRaw
                     @>
                 TimeVal = <@ Units.intToFloat (%%Expr.Var tIdxVar: int) |> backend.atomic.fromFloatS @>
@@ -1075,7 +1093,7 @@ module Language =
                 then
                     let unnecessary = Set.difference present requiredParams
                     if not unnecessary.IsEmpty
-                    then failwithf "The following parameters were specified but are unnecessary: %A (ALL req = %A; L = %A; ALL param = %A -> %A)" unnecessary requiredParams requirements parameters states
+                    then failwithf "The following parameters were specified but are unnecessary: %A" unnecessary
 
                     let missing = Set.difference requiredParams present
                     if not missing.IsEmpty
