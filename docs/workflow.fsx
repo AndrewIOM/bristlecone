@@ -50,7 +50,7 @@ is given below:
 open Bristlecone
 
 let replicates = 3 // number of replications per analysis
-let endCondition = Optimisation.EndConditions.atIteration 100000<iteration>
+let endCondition: EstimationEngine.EndCondition<1> = Optimisation.EndConditions.atIteration 100000<iteration>
 
 let workPackages datasets hypotheses engine =
     seq {

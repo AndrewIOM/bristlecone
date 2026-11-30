@@ -12,6 +12,7 @@ index: 3
 
 (*** condition: prepare ***)
 #nowarn "211"
+#r "nuget: FsDiff, 1.0.0-beta2"
 #r "../src/Bristlecone/bin/Debug/net10.0/Bristlecone.dll"
 (*** condition: fsx ***)
 #if FSX
@@ -51,8 +52,8 @@ function to match the `EstimationEngine.Integration.IntegrationRoutine` type sig
 
 open Bristlecone
 
-let myCustomIntegrator: EstimationEngine.Integration.IntegrationRoutine =
-    fun tInitial tEnd tStep initialConditions (rhs:EstimationEngine.ParameterisedRHS) ->
+let myCustomIntegrator: EstimationEngine.Integration.IntegrationRoutine<'S,'V,'M> =
+    fun engine tInitial tEnd tStep initialConditions (rhs:EstimationEngine.ParameterisedRHS<'S,'V>) ->
         invalidOp "Doesn't actually do anything!"
 
 let engine () =

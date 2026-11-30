@@ -1747,4 +1747,5 @@ module Language =
 
                 Hypothesis(Model.compileWith numBackend withParams, logs |> List.map fst))
 
-        let compile numBackend builders = compileWith numBackend builders
+        let compile builders =
+            compileWith Numerics.Backends.FsDiff.engine builders

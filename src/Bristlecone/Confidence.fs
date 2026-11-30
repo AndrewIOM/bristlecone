@@ -68,7 +68,14 @@ module ProfileLikelihood =
 
     /// The profile likelihood method samples the likelihood space
     /// around the Maximum Likelihood Estimate
-    let profile fit engine subject (hypothesis: ModelSystem<'S, 'V, 'modelTimeUnit>) n result =
+    let profile
+        fit
+        (engine: EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'space>)
+        subject
+        (hypothesis: ModelSystem<'S, 'V, 'modelTimeUnit>)
+        n
+        result
+        =
 
         // Start at the MLE
         let hypothesisMle =
@@ -78,20 +85,29 @@ module ProfileLikelihood =
         // Perturb and re‑fit locally around the MLE
         let mle = result.Likelihood
 
-        let transforms =
-            Parameter.Pool.compileTransformsBounded engine.Backend result.Parameters
+        // let transforms =
+        //     Parameter.Pool.compileTransformsBounded engine.Backend result.Parameters
 
-        let customFit =
-            fit
-                { engine with
-                    OptimiseWith =
-                        MonteCarlo.SimulatedAnnealing.Tuning.perturb
-                            0.01
-                            { MonteCarlo.SimulatedAnnealing.Tuning.TuningSettings.Default with
-                                MinTuneLength = n * 2<iteration> } }
+        let perturb =
+            MonteCarlo.SimulatedAnnealing.Tuning.perturb
+                0.01
+                { MonteCarlo.SimulatedAnnealing.Tuning.TuningSettings.Default with
+                    MinTuneLength = n * 2<iteration> }
+
+        let useEngine =
+            { TimeHandling = engine.TimeHandling
+              OptimiseWith = perturb
+              LogTo = engine.LogTo
+              Random = engine.Random
+              ToModelTime = engine.ToModelTime
+              InterpolationGlobal = engine.InterpolationGlobal
+              InterpolationPerVariable = engine.InterpolationPerVariable
+              Backend = engine.Backend
+              Conditioning = engine.Conditioning }
 
         let rec fit' currentTrace =
-            let a = customFit (EndConditions.atIteration 100<iteration>) subject hypothesisMle
+            let a =
+                fit useEngine (EndConditions.atIteration 100<iteration>) subject hypothesisMle
 
             let validTrace =
                 a.Trace

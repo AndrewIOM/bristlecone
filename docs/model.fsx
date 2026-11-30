@@ -12,6 +12,7 @@ index: 2
 
 (*** condition: prepare ***)
 #nowarn "211"
+#r "nuget: FsDiff, 1.0.0-beta2"
 #r "../src/Bristlecone/bin/Debug/net10.0/Bristlecone.dll"
 (*** condition: fsx ***)
 #if FSX
@@ -105,7 +106,7 @@ let hypothesis =
     |> Model.addRateEquation N ``dN/dt``
     |> Model.estimateParameter r
     |> Model.estimateParameter K
-    |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares [ Require.state N ])
+    |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares Numerics.Backends.FsDiff.engine [ Require.state N ])
     |> Model.compile
 
 (**

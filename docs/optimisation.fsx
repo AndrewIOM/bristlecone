@@ -12,6 +12,7 @@ index: 1
 
 (*** condition: prepare ***)
 #nowarn "211"
+#r "nuget: FsDiff, 1.0.0-beta2"
 #r "../src/Bristlecone/bin/Debug/net10.0/Bristlecone.dll"
 (*** condition: fsx ***)
 #if FSX
@@ -72,7 +73,8 @@ Classical simulated annealing may be used as follows:
 *)
 
 let settings = MonteCarlo.SimulatedAnnealing.AnnealSettings.Classical
-let csa = MonteCarlo.SimulatedAnnealing.classicalSimulatedAnnealing 0.01<``optim-space``> false settings
+
+MonteCarlo.SimulatedAnnealing.classicalSimulatedAnnealing 0.01<``optim-space``> false settings
 
 (**
 Classical SA relies on normal distribution for proposals. The default settings
@@ -92,7 +94,8 @@ Fast simulated annealing may be used as follows:
 *)
 
 let fsaSettings = MonteCarlo.SimulatedAnnealing.AnnealSettings.Fast
-let fsa = MonteCarlo.SimulatedAnnealing.fastSimulatedAnnealing 0.01<``optim-space``> false fsaSettings
+
+MonteCarlo.SimulatedAnnealing.fastSimulatedAnnealing 0.01<``optim-space``> false fsaSettings
 
 (**
 The FSA approach enables greater exploration of more distant portions of
@@ -146,7 +149,7 @@ It can be used as follows:
 let settingsNM = Amoeba.Solver.Default
 (*** include-value: settingsNM ***)
 
-let single: EstimationEngine.Optimisation.Optimiser = Amoeba.single settingsNM
+Amoeba.single settingsNM
 
 (**
 A single Nelder-Mead solver is highly subject to local minima. To reduce
@@ -277,14 +280,20 @@ MonteCarlo.``Metropolis-within Gibbs``
 (**
 ### Defining a custom optimisation method
 
-A custom optimisation 
-procedure can be used with Bristlecone by plugging in as follows:
+Optimisation methods may be configured to run in 'bounded' or 'transformed'
+parameter space. Bounded space algorithms see parameter values in the original
+units and have access to a domain that specifies the allowed values for each parameter.
+Conversely, transformed space pre-transforms parameter values in and out of the objective
+such that 
+
+* `Bristlecone.Optimisation.OptimSpaces.transformed` - transformed space
+* `Bristlecone.Optimisation.OptimSpaces.detached` - untransformed (bounded) space
 *)
 
-let myCustomOptimiser: EstimationEngine.Optimisation.Optimiser =
-    EstimationEngine.Optimisation.InDetachedSpace
-    <| fun writeOut n domain f -> invalidOp "Doesn't actually do anything!"
+let myCustomOptimiser1 =
+    Optimisation.OptimSpaces.transformed <| fun random writeOut endCondition domain startPoint f ->
+        invalidOp "Doesn't actually do anything!"
 
 Bristlecone.mkContinuous ()
-|> Bristlecone.withCustomOptimisation myCustomOptimiser
+|> Bristlecone.withCustomOptimisation myCustomOptimiser1
 

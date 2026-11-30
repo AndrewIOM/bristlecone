@@ -12,9 +12,9 @@ index: 4
 
 (*** condition: prepare ***)
 #nowarn "211"
-#r "nuget: DiffSharp-cpu, v=1.0.7"
+#r "nuget: FsDiff, 1.0.0-beta2"
 #r "nuget: MathNet.Numerics.FSharp,5.0.0"
-#r "nuget: FSharp.Data,6.6"
+#r "nuget: FSharp.Data,8.2"
 #r "../../src/Bristlecone/bin/Debug/net10.0/Bristlecone.dll"
 
 #r "nuget: Plotly.NET, 4.2.0"
@@ -105,7 +105,7 @@ let baseModel
     let nFromProxy : ModelExpression<conc> = (Measure obsN - P αδ15N) / P βδ15N
 
     // -log likelihood function
-    let NLL = ModelLibrary.NegLogLikelihood.BivariateNormal (Require.state X) (Require.measure obsN) σx σy ρ
+    let NLL = ModelLibrary.NegLogLikelihood.BivariateNormal Numerics.Backends.FsDiff.engine (Require.state X) (Require.measure obsN) σx σy ρ
 
     Model.empty
     // Add the core ecological ODEs:
@@ -286,7 +286,7 @@ We can fit the ecological models to data by defining an estimation engine
 that contains the method that will be applied for model fitting:
 *)
 
-let engine: EstimationEngine.EstimationEngine<DatingMethods.Radiocarbon<``cal yr BP``>,float<``cal yr BP``>,year,1> =
+let engine: EstimationEngine.EstimationEngine<'S,'V,'M,DatingMethods.Radiocarbon<``cal yr BP``>,float<``cal yr BP``>,year,1,``optim-space``> =
     Bristlecone.mkContinuous ()
     |> Bristlecone.withCustomOptimisation ( Optimisation.MonteCarlo.Filzbach.filzbach
            { Optimisation.MonteCarlo.Filzbach.FilzbachSettings.Default with BurnLength = Optimisation.EndConditions.atIteration 200000<iteration> })

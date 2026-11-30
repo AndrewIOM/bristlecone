@@ -214,8 +214,8 @@ module NegLogLikelihood =
         /// Log likelihood function for dual simultaneous system, assuming Gaussian error for both x and y.
         /// Requires parameters 'σ[x]', 'σ[y]' and 'ρ' to be defined and passed as arguments.
         /// </summary>
-        let bivariateGaussian<[<Measure>] 'ux, [<Measure>] 'uy, [<Measure>] 'state, 'S, 'V>
-            numEngine
+        let bivariateGaussian<[<Measure>] 'ux, [<Measure>] 'uy, [<Measure>] 'state, 'S, 'V, 'M>
+            (numEngine: NumericEngine<'S, 'V, 'M>)
             (key1: Language.Require.ObsForLikelihood<'ux>)
             (key2: Language.Require.ObsForLikelihood<'uy>)
             (sigmax: Language.IncludedParameter<'ux>)

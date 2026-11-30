@@ -9,6 +9,7 @@ index: 4
 
 (*** condition: prepare ***)
 #nowarn "211"
+#r "nuget: FsDiff, 1.0.0-beta2"
 #r "../src/Bristlecone/bin/Debug/net10.0/Bristlecone.dll"
 (*** condition: fsx ***)
 #if FSX
@@ -56,7 +57,7 @@ first define a base model as a `ModelSystem` that takes a number of interchangab
 let r = parameter "r" Positive 0.01< / Time.month> 1.00< / Time.month>
 let m = state<kilogram> "m"
 
-let NLL = ModelLibrary.NegLogLikelihood.SumOfSquares [ Require.state m ]
+let NLL = ModelLibrary.NegLogLikelihood.SumOfSquares Numerics.Backends.FsDiff.engine [ Require.state m ]
 
 let baseModel growthLimit lossRate =
     Model.empty<Time.month>

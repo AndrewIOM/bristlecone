@@ -28,9 +28,9 @@ First, we open Bristlecone core libraries.
 *)
 
 (*** condition: prepare ***)
-#r "nuget: DiffSharp-cpu, v=1.0.7"
+#r "nuget: FsDiff, 1.0.0-beta2"
 #r "nuget: MathNet.Numerics.FSharp,5.0.0"
-#r "nuget: FSharp.Data,6.6"
+#r "nuget: FSharp.Data,8.2"
 #r "../../src/Bristlecone/bin/Debug/net10.0/Bristlecone.dll"
 #r "../../src/Bristlecone.Dendro/bin/Debug/net10.0/Bristlecone.Dendro.dll"
 #r "nuget: Plotly.NET, 4.2.0"
@@ -180,7 +180,7 @@ let results =
     |> List.map (fun h ->
             let hy =
                 snd h
-                |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.NormalWithVariance (Require.state mass) variance)
+                |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.NormalWithVariance Numerics.Backends.FsDiff.engine (Require.state mass) variance)
                 |> Model.compile
             fst h, Bristlecone.fit Settings.engine Settings.endCond data hy
     )
@@ -320,7 +320,7 @@ let likelihoodProfile =
         let h =
             GrowthFunctions.hypotheses |> Seq.find (fun s -> fst s = name)
             |> snd
-            |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.NormalWithVariance (Require.state mass) variance)
+            |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.NormalWithVariance Numerics.Backends.FsDiff.engine (Require.state mass) variance)
             |> Model.compile
 
         // Run a profile likelihood around the Maximum Likelihood Estimate:
