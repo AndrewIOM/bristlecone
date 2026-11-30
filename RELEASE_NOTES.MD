@@ -1,6 +1,10 @@
-#### 4.0.0-beta1
+#### 4.0.0-beta1 - 2026-11-30
 * FEATURE: Numeric backends. Switch numeric type system (DiffSharp, floats, etc.)
 * FEATURE: Simulation mode, for purely running simulations of model systems.
+
+#### 3.1.2 - 2026-08-27
+* Archival release to support JOSS manuscript.
+* ENHANCEMENT: Enforce discrete/continuous equations with appropriate models at compile time.
 
 #### 3.1.1 - 2026-05-23
 * BUGFIX: discrete-time models correctly handle computed initial state
