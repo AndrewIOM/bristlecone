@@ -135,9 +135,7 @@ module EndConditions =
                     |> List.pairwise
                     |> List.map (fun ((_, θ1), (_, θ2)) ->
                         // Squared length:
-                        Array.zip θ1 θ2
-                        |> Array.sumBy(fun (a,b) -> (a - b) * (a - b))
-                    )
+                        Array.zip θ1 θ2 |> Array.sumBy (fun (a, b) -> (a - b) * (a - b)))
 
                 if List.forall (fun d -> d < threshold) jumps then
                     Stationary
