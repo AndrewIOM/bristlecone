@@ -201,7 +201,7 @@ module Regression =
                 slope, nan
             else
                 let tStat = slope / seSlope
-                let tDist = MathNet.Numerics.Distributions.StudentT(0.0, 1.0, n - 2.0)
+                let tDist = StudentT(0.0, 1.0, n - 2.0)
                 let pVal = 2.0 * (1.0 - tDist.CumulativeDistribution(abs tStat))
                 slope, pVal
 
@@ -235,192 +235,206 @@ module TrendAnalysis =
 /// Statistics for determining the root of non-linear equations.
 module RootFinding =
 
+    open Bristlecone.Numerics
+    open Bristlecone.Numerics.Typed
+
     /// Secant method for finding root of non-linear equations. This method is faster than bisection, but may not converge on a root.
-    let rec secant n N f x0 x1 x2 : float =
-        if n >= N then
-            x0
+    let rec secant
+        (engine: NumericEngine<'S, 'V, 'M>)
+        (n: int)
+        maxIter
+        (f: FsScalar<'S, 'u> -> FsScalar<'S, 'u>)
+        x0
+        x1
+        : FsScalar<'S, 'u> =
+        if n >= maxIter then
+            x1
         else
-            let x = x1 - (f (x1)) * ((x1 - x0) / (f (x1) - f (x0)))
-            secant (n + 1) N f x x0 x2
+            let fx0 = f x0
+            let fx1 = f x1
+            let x = x1 - fx1 * ((x1 - x0) / (fx1 - fx0))
+            secant engine (n + 1) maxIter f x1 x
 
     /// Bisect method for finding root of non-linear equations.
-    let rec bisect n N f a b t : float =
-        if n >= N then
-            nan
-        else
-            let c = (a + b) / 2.
+    /// `adSafe` keeps within tensor space for all operations,
+    /// but is substantially slower owing to two casts.
+    let bisect
+        (backend: NumericBackend<'S, 'C>)
+        (f: 'C -> 'C)
+        (target: 'C)
+        (lo: 'C)
+        (hi: 'C)
+        (tol: 'C)
+        (maxIter: int)
+        : 'C =
 
-            if (f c) = 0.0 || (b - a) / 2. < t then
+        let fa0 = backend.sub (f lo) target
+        let fb0 = backend.sub (f hi) target
+
+        let len = backend.length lo
+        let zero = backend.promote backend.atomic.constants.zero len
+        let half = backend.promote backend.atomic.constants.half len
+        let one = backend.promote backend.atomic.constants.one len
+
+        let rec loop (a: 'C, fa: 'C) (b: 'C, fb: 'C) i =
+            let c = backend.mul (backend.add a b) half
+            let fc = backend.sub (f c) target
+
+            if i >= maxIter then
                 c
-            else if sign (f c) = sign (f a) then
-                bisect (n + 1) N f c b t
             else
-                bisect (n + 1) N f a c t
+                let mask1 = backend.lt (backend.abs fc) tol
+                let mask2 = backend.lt (backend.mul (backend.sub b a) half) tol
+                let stopF = backend.max mask1 mask2
+                let contF = backend.sub one stopF
 
-    module Tensor =
+                let prod = backend.mul fa fc
+                let mask = backend.gt prod zero
+                let invMask = backend.sub one mask
 
-        open DiffSharp
+                //let a' = a * stopF + (a * invMask + c * mask) * contF
+                let a' =
+                    backend.add
+                        (backend.mul a stopF)
+                        (backend.mul (backend.add (backend.mul a invMask) (backend.mul c mask)) contF)
+                //let b' = b * stopF + (b * mask + c * invMask) * contF
+                let b' =
+                    backend.add
+                        (backend.mul b stopF)
+                        (backend.mul (backend.add (backend.mul b mask) (backend.mul c invMask)) contF)
 
-        let private one = Bristlecone.Tensors.allocateTensor 1.0
-        let private two = Bristlecone.Tensors.allocateTensor 2.0
-        let private half = Bristlecone.Tensors.allocateTensor 0.5
-        let private zero = Bristlecone.Tensors.allocateTensor 0.
-        let private absTol = Bristlecone.Tensors.allocateTensor 1e-8
-        let private relTol = Bristlecone.Tensors.allocateTensor 1e-6
+                // fa' = fa * stopF + (fa * invMask + fc * mask) * contF
+                let fa' =
+                    backend.add
+                        (backend.mul fa stopF)
+                        (backend.mul (backend.add (backend.mul fa invMask) (backend.mul fc mask)) contF)
+                // fb' = fb * stopF + (fb * mask + fc * invMask) * contF
+                let fb' =
+                    backend.add
+                        (backend.mul fb stopF)
+                        (backend.mul (backend.add (backend.mul fb mask) (backend.mul fc invMask)) contF)
 
-        /// Functions for constraining the interval over which to conduct
-        /// root-finding.
-        module Interval =
+                loop (a', fa') (b', fb') (i + 1)
 
-            let makeGrid (n: int) (lo: Tensor) (hi: Tensor) =
-                let idx = dsharp.linspace (0.0, 1.0, n + 1)
-                lo + idx * (hi - lo)
-
-            let detectOutOfRange penaltyScale target (values: Tensor) =
-                let fLo, fHi = values.[0], values.[values.nelement - 1]
-
-                let below = dsharp.lt (target, fLo) |> fun m -> dsharp.clamp (m.sum (), 0.0, 1.0)
-
-                let above = dsharp.gt (target, fHi) |> fun m -> dsharp.clamp (m.sum (), 0.0, 1.0)
-                let outOfRange = below + above
-                let inRange = one - outOfRange
-
-                let dist = (fLo - target) * below + (target - fHi) * above
-                let penalty = dsharp.pow (dist, two) * penaltyScale
-
-                below, above, outOfRange, inRange, penalty
-
-            let narrowInterval (grid: Tensor) values (target: Tensor) =
-                let n = grid.nelement - 1
-
-                let diffs = values - target
-                let signs = dsharp.sign diffs
-                let prod = signs.[0 .. n - 1] * signs.[1..n]
-
-                let zeros = dsharp.zerosLike prod
-                let changeMask = dsharp.lt (prod, zeros) |> fun t -> dsharp.cast (t, grid.dtype)
-
-                // For a single sign change, these sums pick out exactly that interval.
-                let loNarrow = (changeMask * grid.[0 .. n - 1]).sum ()
-                let hiNarrow = (changeMask * grid.[1..n]).sum ()
-
-                let hasChange = changeMask.sum () |> fun s -> dsharp.clamp (s, 0.0, 1.0)
-
-                loNarrow, hiNarrow, hasChange
-
-            let identify n penaltyScale f (target: Tensor) (lo: Tensor) (hi: Tensor) =
-                let grid = makeGrid n lo hi
-                let values: Tensor = f grid
-
-                let below, above, outOfRange, inRange, penalty =
-                    detectOutOfRange penaltyScale target values
-
-                let clamped = below * lo + above * hi
-                let loNarrow, hiNarrow, hasChange = narrowInterval grid values target
-
-                let lo2 =
-                    outOfRange * clamped + inRange * (hasChange * loNarrow + (one - hasChange) * lo)
-
-                let hi2 =
-                    outOfRange * clamped + inRange * (hasChange * hiNarrow + (one - hasChange) * hi)
-
-                {| Low = lo2
-                   High = hi2
-                   Penalty = penalty
-                   InRange = inRange
-                   Grid = grid
-                   Values = values |}
+        loop (lo, fa0) (hi, fb0) 0
 
 
-        /// Finds the root of a non-linear equation by solving f() over
-        /// an equally-spaced grid of size `nGrid`. Uses AD gradients.
-        let refinedGrid
-            (f: Tensor -> Tensor)
-            (target: Tensor)
-            (grid: Tensor)
-            (values: Tensor)
-            (lo: Tensor)
-            (hi: Tensor)
-            : Tensor =
+    /// Functions for constraining the interval over which to conduct
+    /// root-finding.
+    module Interval =
 
-            let errors = dsharp.abs (values - target)
-            let minErr = dsharp.min errors
-            let minErrExpanded = dsharp.fullLike (errors, minErr)
+        open Bristlecone.Numerics.Typed
 
-            let eps =
-                let raw = dsharp.max (absTol, dsharp.abs minErr * relTol)
-                dsharp.fullLike (errors, raw)
+// /// A scalar version for working with single-value problems.
+// module Scalar =
 
-            let diff = dsharp.abs (errors - minErrExpanded)
-            let mask = dsharp.le (diff, eps) |> fun t -> dsharp.cast (t, grid.dtype)
+//     let makeGrid numEng (n: int) (lo: TypedScalar<'S,'u>) (hi: TypedScalar<'S,'u>) =
+//         Stats.linspace numEng lo hi (n + 1)
 
-            let x0 = (mask * grid).sum ()
+//     let detectOutOfRange (penaltyScale: TypedScalar<'S,1>) (target: TypedScalar<'S,'u>) (values: TypedVector<'S,'V,'u>) =
+//         let fLo, fHi = Vector.itemAt 0 values, Vector.itemAt (Vector.length values - 1) values
+//         let below = Scalar.lt target fLo |> fun m -> Typed.clamp (Typed.sumVector m) Typed.Constants.zero Typed.Constants.one
 
-            let fLifted z = f z - target
-            let fx = fLifted x0
-            let dfx = dsharp.grad fLifted x0
-            let x1 = x0 - fx / dfx
+//         let above = Typed.gt target fHi |> fun m -> Typed.clamp (m.sum ()) Typed.Constants.zero Typed.Constants.one
+//         let outOfRange = below + above
+//         let inRange = Typed.Constants.one - outOfRange
 
-            dsharp.max (lo, dsharp.min (hi, x1))
+//         let dist = (fLo - target) * below + (target - fHi) * above
+//         let penalty = Typed.pow dist Typed.Constants.two * penaltyScale
+
+//         below, above, outOfRange, inRange, penalty
+
+//     let narrowInterval (grid: TypedVector<'u>) (values: TypedVector<'u>) (target: TypedScalar<'u>) =
+//         let n = grid.nelement - 1
+
+//         let diffs = values - target
+//         let signs = Typed.signVector diffs
+//         let prod = signs.[0 .. n - 1] * signs.[1..n]
+
+//         let zeros = dsharp.zerosLike prod
+//         let changeMask = dsharp.lt (prod, zeros) |> fun t -> dsharp.cast (t, grid.dtype)
+
+//         // For a single sign change, these sums pick out exactly that interval.
+//         let loNarrow = (changeMask * grid.[0 .. n - 1]).sum ()
+//         let hiNarrow = (changeMask * grid.[1..n]).sum ()
+
+//         let hasChange = changeMask.sum () |> fun s -> dsharp.clamp (s, 0.0, 1.0)
+
+//         loNarrow, hiNarrow, hasChange
+
+//     let identify n penaltyScale f (target: TypedScalar<'u>) (lo: TypedScalar<'u>) (hi: TypedScalar<'u>) =
+//         let grid = makeGrid n lo hi
+//         let values = f grid
+
+//         let below, above, outOfRange, inRange, penalty =
+//             detectOutOfRange penaltyScale target values
+
+//         let clamped = below * lo + above * hi
+//         let loNarrow, hiNarrow, hasChange = narrowInterval grid values target
+
+//         let lo2 =
+//             outOfRange * clamped + inRange * (hasChange * loNarrow + (Typed.Constants.one - hasChange) * lo)
+
+//         let hi2 =
+//             outOfRange * clamped + inRange * (hasChange * hiNarrow + (Typed.Constants.one - hasChange) * hi)
+
+//         {| Low = lo2
+//            High = hi2
+//            Penalty = penalty
+//            InRange = inRange
+//            Grid = grid
+//            Values = values |}
 
 
-        /// Bisect method for finding root of non-linear equations.
-        /// `adSafe` keeps within tensor space for all operations,
-        /// but is substantially slower owing to two casts.
-        let bisect
-            (f: Tensor -> Tensor)
-            (target: Tensor)
-            (lo: Tensor)
-            (hi: Tensor)
-            (tol: Tensor)
-            (maxIter: int)
-            : Tensor =
+// /// Finds the root of a non-linear equation by solving f() over
+// /// an equally-spaced grid of size `nGrid`. Uses AD gradients.
+// let refinedGrid
+//     (f: TypedVector<1> -> TypedVector<'v>)
+//     (target: TypedScalar<'v>)
+//     (grid: TypedVector<'u>)
+//     (values: TypedVector<'v>)
+//     (lo: TypedScalar<'u>)
+//     (hi: TypedScalar<'u>)
+//     : TypedScalar<'u> =
 
-            let fa0 = f lo - target
-            let fb0 = f hi - target
+//     let errors = Typed.absVector (values - target)
+//     let minErr = Typed.minVector errors
+//     let minErrExpanded = dsharp.fullLike (errors, minErr)
 
-            let rec loop (a: Tensor, fa: Tensor) (b: Tensor, fb: Tensor) i =
-                let c = (a + b) * half
-                let fc = f c - target
+//     let eps =
+//         let raw = dsharp.max (absTol, dsharp.abs minErr * relTol)
+//         dsharp.fullLike (errors, raw)
 
-                if i >= maxIter then
-                    c
-                else
-                    let stopMask = dsharp.lt (dsharp.abs fc, tol) + dsharp.lt ((b - a) * half, tol)
-                    let stopF = dsharp.cast (stopMask, a.dtype)
-                    let contF = one - stopF
+//     let diff = dsharp.abs (errors - minErrExpanded)
+//     let mask = dsharp.le (diff, eps) |> fun t -> dsharp.cast (t, grid.dtype)
 
-                    let prod = fa * fc
-                    let mask = dsharp.cast (dsharp.gt (prod, zero), a.dtype)
-                    let invMask = one - mask
+//     let x0 = (mask * grid).sum ()
 
-                    let a' = a * stopF + (a * invMask + c * mask) * contF
-                    let b' = b * stopF + (b * mask + c * invMask) * contF
+//     let fLifted z = f z - target
+//     let fx = fLifted x0
+//     let dfx = dsharp.grad fLifted x0
+//     let x1 = x0 - fx / dfx
 
-                    let fa' = fa * stopF + (fa * invMask + fc * mask) * contF
-                    let fb' = fb * stopF + (fb * mask + fc * invMask) * contF
-                    loop (a', fa') (b', fb') (i + 1)
+//     Scalar.max lo (Scalar.min hi x1)
 
-            loop (lo, fa0) (hi, fb0) 0
+//     /// Newton–Raphson root finder using AD for derivative.
+//     let newtonRaphson
+//         (f: TypedScalar<'u> -> TypedScalar<'v>)
+//         (target: TypedScalar<'v>)
+//         (x0: TypedScalar<'u>)
+//         (lo: TypedScalar<'u>)
+//         (hi: TypedScalar<'u>)
+//         (maxIter: int)
+//         : TypedScalar<'u> =
 
-        /// Newton–Raphson root finder using AD for derivative.
-        let newtonRaphson
-            (f: Tensor -> Tensor)
-            (target: Tensor)
-            (x0: Tensor)
-            (lo: Tensor)
-            (hi: Tensor)
-            (maxIter: int)
-            : Tensor =
+//         let step x _ =
+//             let fLifted z = f z - target
+//             let fx = fLifted x
+//             let dfx = Typed.grad fLifted x
+//             let xNext = x - fx / dfx
+//             Typed.max lo (Typed.min hi xNext)
 
-            let step x _ =
-                let fLifted z = f z - target
-                let fx = fLifted x
-                let dfx = dsharp.grad fLifted x
-                let xNext = x - fx / dfx
-                dsharp.max (lo, dsharp.min (hi, xNext))
-
-            [ 1..maxIter ] |> List.fold step x0
+//         [ 1 .. maxIter ] |> List.fold step x0
 
 
 /// Statistics to measure the convergence of multiple trajectories,

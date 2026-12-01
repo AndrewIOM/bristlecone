@@ -14,7 +14,7 @@ module TestModels =
         Model.empty
         |> Model.addRateEquation X (P a)
         |> Model.estimateParameter a
-        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares [ Require.state X ])
+        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares Config.defaultNumEngine [ Require.state X ])
         |> Model.compile
 
     /// Scaffold a discrete model where there is one parameter (a)
@@ -25,7 +25,7 @@ module TestModels =
         Model.discrete
         |> Model.addDiscreteEquation X (P a)
         |> Model.estimateParameter a
-        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares [ Require.state X ])
+        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares Config.defaultNumEngine [ Require.state X ])
         |> Model.compile
 
     let rateTwoEquationConstant cons bound1 bound2 =
@@ -36,44 +36,51 @@ module TestModels =
         |> Model.addRateEquation X (P a)
         |> Model.addRateEquation Y (P a)
         |> Model.estimateParameter a
-        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares [ Require.state X; Require.state Y ])
+        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares Config.defaultNumEngine [ Require.state X; Require.state Y ])
         |> Model.compile
 
     /// dX/dt = Temperature
     let tempDrivenModel () =
         let X = state "X"
+        let Y = state "dummy"
         let temp = environment "Temp"
-        let dummy = parameter "a" NoConstraints (min 0.1 0.2) (max 0.1 0.2)        
+        let a = parameter "a" NoConstraints 0.01 0.02
         Model.empty
         |> Model.addRateEquation X (Environment temp)   // derivative of X is just the env forcing
-        |> Model.estimateParameter dummy
-        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares [ Require.state X ])
+        |> Model.addRateEquation Y (P a)
+        |> Model.estimateParameter a
+        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares Config.defaultNumEngine [ Require.state X; Require.state Y ])
         |> Model.compile
 
     let tempDrivenModelDiscrete () =
         let X = state "X"
+        let Y = state "dummy"
         let temp = environment "Temp"
-        let dummy = parameter "dummy_a_par" NoConstraints (min 0.1 0.2) (max 0.1 0.2)        
+        let dummy = parameter "dummy_a_par" NoConstraints 0.01 0.02
         Model.discrete
         |> Model.addDiscreteEquation X (Environment temp)   // derivative of X is just the env forcing
+        |> Model.addDiscreteEquation Y (P dummy)
         |> Model.estimateParameter dummy
-        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares [ Require.state X ])
+        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares Config.defaultNumEngine [ Require.state X; Require.state Y ])
         |> Model.compile
 
     let diffSingleEnv (dynCode:ShortCode.ShortCode) (envCode:ShortCode.ShortCode) =
         let X = state dynCode.Value
+        let Y = state "dummy"
         let temp = environment envCode.Value
-        let dummy = parameter "dummy_a_par" NoConstraints (min 0.1 0.2) (max 0.1 0.2)        
+        let dummy = parameter "dummy_a_par" NoConstraints 0.01 0.02
         Model.empty<year>
         |> Model.addRateEquation X (Environment temp)   // derivative of X is just the env forcing
+        |> Model.addRateEquation Y (P dummy)
         |> Model.estimateParameter dummy
-        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares [ Require.state X ])
+        |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.SumOfSquares Config.defaultNumEngine [ Require.state X; Require.state Y ])
         |> Model.compile
 
 
 let defaultEngine () =
-    { TimeHandling = Continuous <| Integration.RungeKutta.rk4
-      OptimiseWith = Optimisation.None.none
+    { Backend = Config.defaultNumEngine
+      TimeHandling = Continuous <| Integration.RungeKutta.rk4
+      OptimiseWith = Optimisation.None.none ()
       LogTo = ignore
       ToModelTime = DateMode.Conversion.CalendarDates.toDays
       Random = MathNet.Numerics.Random.MersenneTwister(1000,true)
@@ -82,8 +89,9 @@ let defaultEngine () =
       Conditioning = Conditioning.RepeatFirstDataPoint }
 
 let defaultEngineDiscrete () =
-    { TimeHandling = Discrete
-      OptimiseWith = Optimisation.None.none
+    { Backend = Config.defaultNumEngine
+      TimeHandling = Discrete
+      OptimiseWith = Optimisation.None.none ()
       LogTo = ignore
       ToModelTime = DateMode.Conversion.CalendarDates.toDays
       Random = MathNet.Numerics.Random.MersenneTwister(1000,true)
@@ -107,7 +115,7 @@ module ``Fit`` =
             let obs =
               [| for i in 0..steps-1 -> (x0.Get + float i) * 1.<ModelSystem.state>, startDate.AddDays(float i) |]
               |> Time.TimeSeries.fromNeoObservations
-            let data = Map.ofList [ (Language.code "X").Value, obs ]
+            let data = Map.ofList [ ((Language.code "X").Value, obs) ]
             let engine =
               { defaultEngine() with
                   Conditioning = if useRepeat then Conditioning.RepeatFirstDataPoint else Conditioning.NoConditioning }
@@ -134,7 +142,7 @@ module ``Fit`` =
             let obs =
               [| for i in 0..steps-1 -> (x0.Get + float i) * 1.<ModelSystem.state>, startDate.AddDays(float i) |]
               |> Time.TimeSeries.fromNeoObservations
-            let data = Map.ofList [ (Language.code "X").Value, obs ]
+            let data = Map.ofList [ ((Language.code "X").Value, obs) ]
             let xs =
                 if isDifferential
                 then
@@ -173,7 +181,7 @@ module ``Fit`` =
                     [ startDate .. startDate + steps ]
                     |> List.map(fun y -> float y, DatingMethods.Annual (y * 1<year>))
                     |> TimeSeries.fromObservations DateMode.annualDateMode
-                let data = Map.ofList [ envCode, env; dynCode, obs ]
+                let data = Map.ofList [ envCode, env; dynCode, obs; (Bristlecone.Language.state "dummy").Code, obs ]
                 // Test engine / settings:
                 let engine = defaultEngine() |> Bristlecone.withTimeConversion DateMode.Conversion.Annual.toYears
                 let model = TestModels.diffSingleEnv dynCode envCode
@@ -260,6 +268,7 @@ module ``Fit`` =
                     Map.ofList [
                         (ShortCode.create "Temp").Value, env
                         (ShortCode.create "X").Value, obs
+                        (ShortCode.create "dummy").Value, obs
                     ]
 
                 let engineLower =
@@ -298,6 +307,7 @@ module ``Fit`` =
                     Map.ofList [
                         (ShortCode.create "Temp").Value, env
                         (ShortCode.create "X").Value, obs
+                        (ShortCode.create "dummy").Value, obs
                     ]
 
                 let engineLower =
@@ -317,5 +327,46 @@ module ``Fit`` =
                 // At midpoint (day 5), the two interpolation schemes should give different X values
                 Expect.notEqual xsLower.[5] xsLinear.[5] "Interpolation mode should affect state trajectory"
 
+
+        ]
+
+
+module Simulate =
+
+    open Bristlecone.Language
+    open Bristlecone.EstimationEngine
+
+    let simulationEngine = {
+        NumEngine = Config.defaultNumEngine
+        TimeHandling = Continuous Integration.RungeKutta.rk4
+        LogTo = ignore
+        Random = MathNet.Numerics.Random.MersenneTwister true
+        ResolutionToModelUnits = DateMode.Conversion.CalendarDates.toMonths
+        InterpolateMode = Solver.InterpolationMode.Linear
+        InteroplateModeFor = Map.empty
+    }
+
+    [<Tests>]
+    let simulate =
+        testList "Simulation" [
+
+            testCase "Model simulation returns correct answer" <| fun _ ->
+
+                let model = TestModels.rateTwoEquationConstant NoConstraints 0.5 0.6
+                let startDate = System.DateTime(2000,01,01)
+                let endTime = 12.<month>
+                let x = code "X" |> Option.get
+                let y = code "Y" |> Option.get
+                let t0 =
+                    Map.ofList [
+                        x, 0.5<ModelSystem.state> |> Config.defaultOfScalar
+                        y, 0.5<ModelSystem.state> |> Config.defaultOfScalar ]
+
+                let result = Bristlecone.simulateAll endTime t0 simulationEngine model startDate None
+                let expectedTimeline = [ 1.<month> .. 1.<month> .. 12.<month> ]
+
+                Expect.hasLength result 12 "Expected 12 months"
+                Expect.equal (List.map snd result) expectedTimeline "Expected single-month stepping"
+                Config.floatEqualTol Accuracy.high (result.Head |> fst |> Map.find x |> Numerics.Typed.Scalar.toFloat) 1.0<ModelSystem.state> "t1 value was not expected"
 
         ]

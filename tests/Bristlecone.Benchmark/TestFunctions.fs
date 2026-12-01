@@ -120,27 +120,29 @@ module Timeseries =
             |> Model.estimateParameter γ // Natural death rate of lynx in the absence of food
             |> Model.estimateParameter δ // Efficiency of turning predated hares into lynx
 
-        let deterministic =
+        let deterministic numEngine =
             predatorPreyBase
             |> Model.useLikelihoodFunction (
-                NegLogLikelihood.SumOfSquares [ Require.state H; Require.state L ]
+                NegLogLikelihood.SumOfSquares numEngine [ Require.state H; Require.state L ]
             )
             |> Model.compile
 
         let σH = parameter "σ[H]" Positive 0.001 0.100
         let σL = parameter "σ[L]" Positive 0.001 0.100
 
-        let noisy =
+        let noisy numEngine =
 
             let NLL =
-                NegLogLikelihood.LogNormal (Require.state H) σH +
-                NegLogLikelihood.LogNormal (Require.state L) σL
+                NegLogLikelihood.LogNormal numEngine (Require.state H) σH +
+                NegLogLikelihood.LogNormal numEngine (Require.state L) σL
 
             predatorPreyBase
+            |> Model.estimateParameter σH
+            |> Model.estimateParameter σL
             |> Model.useLikelihoodFunction NLL
             |> Model.compile
 
-        let test withNoise logger optimise endCondition =
+        let test withNoise numEngine logger optimise endCondition =
             
             let engine =
                 Bristlecone.mkContinuous ()
@@ -162,9 +164,9 @@ module Timeseries =
                     settings
                     |> Test.withObservationError (Require.state H) (Test.Error.normal σH)
                     |> Test.withObservationError (Require.state L) (Test.Error.normal σL)
-                Bristlecone.tryTestModel engine endCondition settings noisy
+                Bristlecone.tryTestModel engine endCondition settings (noisy numEngine)
             else
-                Bristlecone.tryTestModel engine endCondition settings deterministic
+                Bristlecone.tryTestModel engine endCondition settings (deterministic numEngine)
 
 
     /// A two-compartment soil carbon model that represents the fast turnover
@@ -179,6 +181,7 @@ module Timeseries =
         // States
         let Cf = state<gram/area> "Cf" // fast pool
         let Cs = state<gram/area> "Cs" // slow pool
+        let cumulativeR = state<gram/area> "cumResp" // slow pool
 
         // Environmental input: soil temperature
         let Ts = environment "T_soil"
@@ -189,8 +192,8 @@ module Timeseries =
         let soilCarbonBase =
 
             // Parameters
-            let kf = parameter "kf" Positive 0.001< / day> 0.1< / day> // fast pool base decay rate
-            let ks = parameter "ks" Positive 0.0001< / day> 0.01< / day> // slow pool base decay rate
+            let kf = parameter "kf" Positive 0.001</day> 0.1</day> // fast pool base decay rate
+            let ks = parameter "ks" Positive 0.0001</day> 0.01</day> // slow pool base decay rate
             let Q10 = parameter "Q10" Positive 1.5 3.0 // temperature sensitivity
             let alpha = parameter "alpha" Positive 0.1 0.9 // efficiency of humification
 
@@ -200,15 +203,17 @@ module Timeseries =
             // Rate equations
             let ``dCf/dt``: ModelExpression<(gram/area)/day> = -(P kf * tempEffect) * This
             let ``dCs/dt``: ModelExpression<(gram/area)/day> =
-                P alpha * (P kf * tempEffect) * Environment Cf - (P ks * tempEffect) * This
+                P alpha * (P kf * tempEffect) * State Cf - (P ks * tempEffect) * This
 
             // Derived measurement: soil respiration flux
+            let ``dCumulativeR/dt`` = (P kf * tempEffect) * State Cf + (P ks * tempEffect) * State Cs
             let respiration: ModelExpression<(gram/area)/day> =
-                (P kf * tempEffect) * State Cf + (P ks * tempEffect) * State Cs
+                (State cumulativeR - StateAt(-1<``time index``>, cumulativeR)) / Constant 1.<day>
 
             Model.empty
             |> Model.addRateEquation Cf ``dCf/dt``
             |> Model.addRateEquation Cs ``dCs/dt``
+            |> Model.addRateEquation cumulativeR ``dCumulativeR/dt``
             |> Model.addMeasure R respiration
             |> Model.estimateParameter kf
             |> Model.estimateParameter ks
@@ -216,21 +221,22 @@ module Timeseries =
             |> Model.estimateParameter alpha
 
         // Deterministic fit
-        let deterministic =
+        let deterministic numEngine =
             soilCarbonBase
-            |> Model.useLikelihoodFunction (NegLogLikelihood.SumOfSquares [ Require.measure R ])
+            |> Model.useLikelihoodFunction (NegLogLikelihood.SumOfSquares numEngine [ Require.measure R ])
             |> Model.compile
 
         let sigma = parameter "σ" Positive 0.001<(gram/area)/day> 10.0<(gram/area)/day>
 
         // With Gaussian observation noise
-        let noisy =
-            let NLL = NegLogLikelihood.Normal (Require.measure R) sigma
+        let noisy backend =
+            let NLL = NegLogLikelihood.Normal backend (Require.measure R) sigma
             soilCarbonBase
+            |> Model.estimateParameter sigma
             |> Model.useLikelihoodFunction NLL
             |> Model.compile
 
-        let test withNoise logger optimise endCondition =
+        let test withNoise numEngine logger optimise endCondition =
             
             let engine =
                 Bristlecone.mkContinuous ()
@@ -242,15 +248,27 @@ module Timeseries =
                 Dendro.Environment.Synthetic.genTemperatureSeasonal
                     10.<celsius> 10.<celsius> 365.<day> 0.
 
+
+            // TODO Problems running daily model in test harness here:
+            // -> Crashes if omit Test.resolution (key not in dict)
+            // -> Crashes if Daily 1 (some states not conditioned at t0):
             let settings =
                 Test.defaultSettings
                 |> Test.resolution (Daily 1<day>)
                 |> Test.seriesLength 30
-                |> Test.withObservationError (Require.measure R) (Test.Error.normal sigma)
                 |> Test.rule (Require.measure R) (Test.GenerationRules.alwaysLessThan 1000.)
+                |> Test.t1 (Require.state Cf) 50.0<gram/area>
+                |> Test.t1 (Require.state Cs) 50.0<gram/area>
+                |> Test.t1 (Require.state cumulativeR) 0.<gram/area>
                 |> Test.withEnvironmentGenBySpan Ts mkTemperature (fun x -> float x.Days * 1.<day>)
 
-            Bristlecone.tryTestModel engine endCondition settings (if withNoise then noisy else deterministic)
+            if withNoise
+            then
+                let settings =
+                    settings
+                    |> Test.withObservationError (Require.measure R) (Test.Error.normal sigma)
+                Bristlecone.tryTestModel engine endCondition settings (noisy numEngine)
+            else Bristlecone.tryTestModel engine endCondition settings (deterministic numEngine)
 
 
     /// A discrete-time test model, which represents the temperature-dependence
@@ -264,7 +282,7 @@ module Timeseries =
         let logN = measure "logN"
         let temperatureAnomaly = environment<celsius> "T"
 
-        let rickerBase: ModelBuilder.ModelBuilder<ModelBuilder.Discrete,day> =
+        let rickerBase =
 
             // Parameters
             let r = parameter "r" NoConstraints 0.1 2.0 // maximum per‑capita growth rate (intrinsic growth rate)
@@ -276,28 +294,29 @@ module Timeseries =
 
             let eqLogNM = State N |> Logarithm
 
-            Model.discrete
+            Model.discrete<day>
             |> Model.addDiscreteEquation N ``N[t+1]``
             |> Model.addMeasure logN eqLogNM
             |> Model.estimateParameter r
             |> Model.estimateParameter K
             |> Model.estimateParameter beta
 
-        let deterministic =
+        let deterministic numEngine =
             rickerBase
-            |> Model.useLikelihoodFunction (NegLogLikelihood.SumOfSquares [ Require.measure logN ])
+            |> Model.useLikelihoodFunction (NegLogLikelihood.SumOfSquares numEngine [ Require.measure logN ])
             |> Model.compile
 
         let sigma = parameter "σ" Positive 0.001 10.0
 
-        let noisy =
-            let NLL = NegLogLikelihood.Normal (Require.measure logN) sigma
+        let noisy numEng =
+            let NLL = NegLogLikelihood.Normal numEng (Require.measure logN) sigma
 
             rickerBase
             |> Model.useLikelihoodFunction NLL
+            |> Model.estimateParameter sigma
             |> Model.compile
 
-        let test withNoise logger optimise endCondition =
+        let test withNoise numEngine logger optimise endCondition =
             
             let engine =
                 Bristlecone.mkDiscrete ()
@@ -317,6 +336,6 @@ module Timeseries =
             if withNoise
             then
                 let settings = settings |> Test.withObservationError (Require.measure logN) (Test.Error.normal sigma)
-                Bristlecone.tryTestModel engine endCondition settings noisy
+                Bristlecone.tryTestModel engine endCondition settings (noisy engine.Backend)
             else 
-                Bristlecone.tryTestModel engine endCondition settings deterministic
+                Bristlecone.tryTestModel engine endCondition settings (deterministic engine.Backend)

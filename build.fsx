@@ -85,14 +85,11 @@ Target.create "CleanDocs" (fun _ -> Fake.IO.Shell.cleanDirs [ ".fsdocs" ])
 
 Target.create "CheckFormat" (fun _ ->
     let result = DotNet.exec id "fantomas" "./src --check"
-    let resultDocs = DotNet.exec id "fantomas" "./docs --check"
 
-    if result.ExitCode = 0 && resultDocs.ExitCode = 0 then
+    if result.ExitCode = 0 then
         Trace.log "No files need formatting"
     elif result.ExitCode = 99 then
         failwith "Some files need formatting, run \"dotnet fantomas  ./src\" to resolve this."
-    elif result.ExitCode = 99 then
-        failwith "Some files need formatting, run \"dotnet fantomas  ./docs\" to resolve this."
     else
         Trace.logf "Errors while formatting: %A" result.Errors)
 

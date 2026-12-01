@@ -7,39 +7,39 @@ module Objective =
 
     open ModelSystem
     open Bristlecone.EstimationEngine
-    open Bristlecone.Tensors
+    open Bristlecone.Numerics.Typed
 
     let accessorFromRealVector
-        (compiled: Parameter.Pool.CompiledTransforms<'space>)
-        (thetaReal: TypedTensor<Vector, ``parameter``>)
-        : ModelSystem.ParameterValueAccessor =
+        scalarBackend
+        (compiled: Parameter.Pool.CompiledTransforms<'S, 'V, 'space>)
+        (thetaReal: FsVector<'S, 'V, ``parameter``>)
+        : ModelSystem.ParameterValueAccessor<'S> =
         let idx = compiled.IndexByName
 
         ParameterValueAccessor(fun name ->
             match Map.tryFind name idx with
-            | Some i -> asScalar<``parameter``> thetaReal.Value.[i]
+            | Some i -> Vector.itemAt scalarBackend i thetaReal
             | None -> invalidOp $"Parameter '{name}' not found")
 
     let prependInitialConditions initial expected =
         expected
         |> Map.map (fun k v ->
             let i = initial |> Map.find k
-            Typed.prepend1D i v)
-
-    let private invalidTensor = Typed.ofScalar (nan * 1.<state>)
+            Vector.prepend i v)
 
     /// Compute the system's `Measures` from the dynamic variables produced by the solver.
     /// All operations happen in Tensor-space. Initial conditions (t0) are added to the front
     /// of the predictions to enable previous value lookup where needed.
     let measure
-        (measures: CodedMap<Measurement<state>>)
-        (parameters: TypedTensor<Vector, ``parameter``>)
-        (expectedDynamic: CodedMap<TypedTensor<Vector, state>>)
-        (initialConditions: CodedMap<TypedTensor<Scalar, state>>)
-        : CodedMap<TypedTensor<Vector, state>> =
+        (measures: CodedMap<Measurement<'S, 'V, state>>)
+        (parameters: FsVector<'S, 'V, ``parameter``>)
+        (expectedDynamic: CodedMap<FsVector<'S, 'V, state>>)
+        (initialConditions: CodedMap<FsScalar<'S, state>>)
+        invalidValue
+        : CodedMap<FsVector<'S, 'V, state>> =
 
         let expectedWithT0 = prependInitialConditions initialConditions expectedDynamic
-        let length = expectedWithT0 |> Seq.head |> (fun kv -> kv.Value |> Typed.length)
+        let length = expectedWithT0 |> Seq.head |> (fun kv -> kv.Value |> Vector.length)
 
         let measuredSeries =
             measures
@@ -47,21 +47,21 @@ module Objective =
                 let buf = ResizeArray()
 
                 let initialThis =
-                    initialConditions |> Map.tryFind measKey |> Option.defaultValue invalidTensor
+                    initialConditions |> Map.tryFind measKey |> Option.defaultValue invalidValue
 
                 for i = 1 to length - 1 do
                     let thisVal = if i = 1 then initialThis else buf.[i - 2]
                     let value = measFn parameters expectedWithT0 thisVal i
                     buf.Add value
 
-                buf.ToArray() |> Typed.stack1D)
+                buf.ToArray() |> Numerics.Stats.stack1D parameters.Backend parameters.Access)
 
         // Merge into dynamic series
         Map.fold (fun acc key value -> Map.add key value acc) expectedDynamic measuredSeries
 
     /// Pairs observed time series to predicted series for dynamic variables only.
     /// Environmental forcings and hidden variables are removed.
-    let pairObservationsToExpected observed expected : CodedMap<SeriesPair<state>> =
+    let pairObservationsToExpected observed expected : CodedMap<SeriesPair<'S, 'V, state>> =
         observed
         |> Map.filter (fun key _ -> expected |> Map.containsKey key)
         |> Map.map (fun key value ->
@@ -69,27 +69,20 @@ module Objective =
                 { Observed = value
                   Expected = expected |> Map.find key }
 
-            if Typed.length r.Observed = Typed.length r.Expected then
+            if Vector.length r.Observed = Vector.length r.Expected then
                 r
             else
                 invalidOp (
                     sprintf
                         "The predicted series %s was a different length to the observed series (%i vs %i)"
                         key.Value
-                        (Typed.length r.Observed)
-                        (Typed.length r.Expected)
+                        (Vector.length r.Observed)
+                        (Vector.length r.Expected)
                 ))
 
-    let compiledFromConfig
-        (config: Parameter.Pool.AnyOptimiserConfig)
-        : Parameter.Pool.CompiledTransforms<``optim-space``> =
-        match config with
-        | Parameter.Pool.DetachedConfig cfg -> cfg.Compiled
-        | Parameter.Pool.TransformedConfig cfg -> unbox cfg.Compiled // TODO remove this unbox and coercion.
-
-    let predict solver measures parameters =
+    let predict invalidValue solver measures parameters =
         let dynamics, initialConditions = solver parameters
-        let measured = measure measures parameters dynamics initialConditions
+        let measured = measure measures parameters dynamics initialConditions invalidValue
         Map.fold (fun acc k v -> acc |> Map.add k v) dynamics measured
 
     /// Computes measurement variables and appends to expected data.
@@ -98,25 +91,28 @@ module Objective =
     /// - A discrete-time solver (for if measurement / computed variables are present)
     /// - Observed data (for calculating likelihood)
     let create
-        (negLogLikFn: ModelSystem.Likelihood<state>)
-        (measures: CodedMap<ModelSystem.Measurement<state>>)
-        (solver: Solver.ConfiguredSolver)
-        config
-        (observed: CodedMap<float<state>[]>)
-        : EstimationEngine.Objective =
-
-        let compiled = compiledFromConfig config
-        let observedTensors = observed |> Map.map (fun _ v -> v |> Tensors.Typed.ofVector)
+        scalarBackend
+        (negLogLikFn: ModelSystem.LikelihoodEval<'S, 'V, state>)
+        (measures: CodedMap<ModelSystem.Measurement<'S, 'V, state>>)
+        (solver: Solver.ConfiguredSolver<'S, 'V>)
+        (config: Parameter.Pool.OptimiserConfig<'S, 'V, 'space>)
+        invalidValue
+        (observed: CodedMap<FsVector<'S, 'V, state>>)
+        : EstimationEngine.Objective<'S, 'V, 'space> =
 
         fun point ->
-            let thetaReal = compiled.Forward point
-            let accessor = accessorFromRealVector compiled thetaReal
+            let thetaReal = config.Compiled.Forward point
+            let accessor = accessorFromRealVector scalarBackend config.Compiled thetaReal
 
             thetaReal
-            |> predict solver measures
-            |> pairObservationsToExpected observedTensors
-            |> negLogLikFn.Evaluate accessor
+            |> predict invalidValue solver measures
+            |> pairObservationsToExpected observed
+            |> negLogLikFn accessor
 
-    let createPredictor (measures: CodedMap<ModelSystem.Measurement<state>>) (solver: Solver.ConfiguredSolver) config =
-        let compiled = compiledFromConfig config
-        compiled.Forward >> predict solver measures
+    let createPredictor
+        invalidValue
+        (measures: CodedMap<ModelSystem.Measurement<'S, 'V, state>>)
+        (solver: Solver.ConfiguredSolver<'S, 'V>)
+        (config: Parameter.Pool.OptimiserConfig<'S, 'V, 'space>)
+        =
+        config.Compiled.Forward >> predict invalidValue solver measures

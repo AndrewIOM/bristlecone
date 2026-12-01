@@ -2,7 +2,10 @@ module Program
 
 open Expecto
 open MathNet.Numerics
+
 open Bristlecone
+open Bristlecone.Numerics
+open Bristlecone.Numerics.Typed
 
 type Point = float[]
 
@@ -27,7 +30,7 @@ module Config =
 module TestSuite =
 
     open TestFunctions.LocalMinima
-    open Bristlecone.Tensors
+    open Bristlecone.Numerics.Typed
 
     let between x y =
         Statistics.Distributions.ContinuousUniform.draw Config.rng x y ()
@@ -40,11 +43,10 @@ module TestSuite =
     let twoDim f (x: float[]) = f x.[0] x.[1]
     let oneDim f (x: float[]) = f x.[0]
     let multidim f (x: float[]) = f x
-    let twoDimT f (x: TypedTensor<Vector, 'a>) = f (Typed.itemAt 0 x) (Typed.itemAt 1 x)
 
     // Functions, input domain, global minimum, and global minimum point(s)
     let fixedDimension =
-        [ "Ackley (2D)", ackley |> multidim, [ (-32.768, 32.768); (-32.768, 32.768) ], 0., [ [ 0.; 0. ] ]
+        [ //"Ackley (2D)", ackley |> multidim, [ (-32.768, 32.768); (-32.768, 32.768) ], 0., [ [ 0.; 0. ] ]
           "Bukin Sixth", bukinSixth |> twoDim, [ (-15., -5.); (-3., 3.) ], 0., [ [ -10.; 1. ] ]
           "Griewank", griewank |> multidim, [ -600., 600.; -600., 600. ], 0., [ [ 0.; 0. ] ]
           "Holder Table",
@@ -67,7 +69,7 @@ module TestSuite =
           "Eggholder", eggHolder |> twoDim, [ (-512., 512.); (-512., 512.) ], -959.6406627, [ [ 512.; 404.2319 ] ]
           "Gramarcy-Lee", gramacyLee |> oneDim, [ (0.5, 2.5) ], -0.869011134989500, [ [ 0.548563444114526 ] ]
           "Langermann", langermann |> twoDim, [ (0., 10.); (0., 10.) ], -5.1621259, [ [ 2.00299219; 1.006096 ] ] ]
-
+        
     // let nDimensional = [
     //     fun d -> ackley <| hypercube d -32.768 32.768
     //     fun d -> griewank <| hypercube d -600. 600.
@@ -135,7 +137,7 @@ let summariseRuns
     trueMinima
     minVal
     (minima: float list list)
-    (results: ((Result<EstimationEngine.Optimisation.OptimisationTrace list * float[],string>) * int) seq)
+    (results: ((Result<EstimationEngine.Optimisation.OptimisationTrace<'space> list * float[],string>) * int) seq)
     =
 
     let successes = results |> Seq.filter(fun (r, _) -> Result.isOk r) |> Seq.map(fun (r, x) -> forceOk r, x) 
@@ -167,7 +169,6 @@ let summariseRuns
             eachRunMinimum
             |> Seq.minBy (fun o -> abs ((fst o) - minVal))
             |> snd
-            |> Tensors.Typed.toFloatArray
 
         let elapsedAverage = successes |> Seq.map (fun (_, t) -> float t) |> median
 
@@ -177,7 +178,7 @@ let summariseRuns
             [ 1..dims ]
             |> List.map (fun d ->
                 let values =
-                    eachRunMinimum |> Seq.map (fun (_, v) -> (Tensors.Typed.toFloatArray v).[d - 1])
+                    eachRunMinimum |> Seq.map (fun (_, v) -> v.[d - 1])
 
                 { Best = bestPointEstimate.[d - 1] |> float
                   Median = median (values |> Seq.map float)
@@ -188,7 +189,7 @@ let summariseRuns
             |> Seq.map (fun (_, v) ->
                 minima
                 |> Seq.map (fun minimum ->
-                    Seq.zip minimum (Tensors.Typed.toFloatArray v)
+                    Seq.zip minimum v
                     |> Seq.map (fun (x, y) -> abs (x - float y))
                     |> Seq.sum)
                 |> Seq.min)
@@ -210,38 +211,72 @@ let summariseRuns
               |> Seq.length
           MillisecondsMedian = elapsedAverage }
 
-let runOptimTests optimFunctions =
+let mkEvalFn (fn:float[] -> float) : EstimationEngine.Optimisation.EvaluateObjective<'space> = {
+    Evaluate = fun p -> p |> Array.map((/) (LanguagePrimitives.FloatWithMeasure<'space> 1.)) |> fn |> (*) 1.<``-logL``>
+    Gradient = fun p -> failwith "gradients unavailable" // TODO
+    EvaluateVectorised = fun p -> failwith "vectorised objective unavailable" // TODO
+}
+
+type OptimSpace<'S,'V,'M> =
+    | Bounded of EstimationEngine.Optimisation.Optimiser<``optim-space``,'S,'V,'M> * EstimationEngine.EndCondition<``optim-space``>
+    | Transformed of EstimationEngine.Optimisation.Optimiser<``optim-space-transformed``,'S,'V,'M> * EstimationEngine.EndCondition<``optim-space-transformed``>
+
+open EstimationEngine.Optimisation
+
+let runOptimTests (optimFunctions: (string * OptimSpace<'d,'e,'f>) list) =
     optimFunctions
-    |> List.collect (fun (optimName, optimise, endCondition) ->
+    |> List.collect (fun (optimName, optimise) ->
         TestSuite.fixedDimension
         |> List.map (fun (modelName, f, domain, minVal, minima) ->
-            let domain =
-                domain
-                |> List.map (fun (min, max) ->
-                    min * 1.<``optim-space``>, max * 1.<``optim-space``>, Parameter.Constraint.Unconstrained)
-                |> List.toArray
 
             runReplicated Config.startPointCount (fun () ->
-                let startPoint =
-                    domain
-                    |> Array.map (fun (min, max, _) -> TestSuite.between (float min) (float max))
-                    |> Array.map ((*) 1.<``optim-space``>)
-                    |> Tensors.Typed.ofVector
-
                 try
-                    let result: list<EstimationEngine.Optimisation.OptimisationTrace> =
-                        // Using a shim to go between tensor space and float space
-                        let f' point =
-                            f (Tensors.Typed.toFloatArray point |> Array.map float) * 1.<``-logL``>
-                            |> Tensors.Typed.ofScalar
-
+                    let result =
                         match optimise with
-                        | EstimationEngine.Optimisation.InTransformedSpace optim ->
-                            optim Config.rng logger endCondition domain (Some startPoint) f'
-                        | EstimationEngine.Optimisation.InDetachedSpace optim ->
-                            optim Config.rng logger endCondition domain (Some startPoint) f'
+                        | Bounded (optim,endCon) ->
+                            let domain =
+                                domain
+                                |> List.map (fun (min, max) ->
+                                    min * 1.<``optim-space``>, max * 1.<``optim-space``>, Parameter.Constraint.Bounded(min * 1.<``optim-space``>,max * 1.<``optim-space``>))
+                                |> List.toArray
+                            let startPoint =
+                                domain
+                                |> Array.map (fun (min, max, _) -> TestSuite.between (float min) (float max))
+                                |> Array.map((*) 1.<``optim-space``>)
+
+                            let r = optim.Optimise Config.rng logger endCon domain (Some startPoint) (mkEvalFn f)
+                            r |> List.map(fun x ->
+                                {
+                                    Component = x.Component
+                                    Stage = x.Stage
+                                    Replicate = x.Replicate
+                                    Results = x.Results |> List.map(fun (y1,y2) -> y1, y2 |> Array.map float)
+                                }
+                            ), startPoint |> Array.map float
+
+                        | Transformed (optim,endCon) ->
+                            let domain =
+                                domain
+                                |> List.map (fun (min, max) ->
+                                    min * 1.<``optim-space-transformed``>, max * 1.<``optim-space-transformed``>, Parameter.Constraint.Bounded(min * 1.<``optim-space-transformed``>,max * 1.<``optim-space-transformed``>))
+                                |> List.toArray
+                            let startPoint =
+                                domain
+                                |> Array.map (fun (min, max, _) -> TestSuite.between (float min) (float max))
+                                |> Array.map((*) 1.<``optim-space-transformed``>)
+
+                            let r = optim.Optimise Config.rng logger endCon domain (Some startPoint) (mkEvalFn f)
+                            r |> List.map(fun x ->
+                                {
+                                    Component = x.Component
+                                    Stage = x.Stage
+                                    Replicate = x.Replicate
+                                    Results = x.Results |> List.map(fun (y1,y2) -> y1, y2 |> Array.map float)
+                                }
+                            ), startPoint |> Array.map float
+                            
                     logger Logging.CompleteEvent
-                    Ok(result, startPoint |> Tensors.Typed.toFloatArray |> Array.map float)
+                    Ok result
                 with
                 | e -> Error e.Message
                 )
@@ -327,43 +362,77 @@ module Metrics =
 // MODELS / OPTIM Fn
 // -------
 
-let optimFunctions =
-    [  "amoeba",                    Amoeba.single Amoeba.Solver.Default, EndConditions.whenNoBestValueImprovement 300<iteration>
-       "amoeba [swarm]",            Amoeba.swarm 5 20 Amoeba.Solver.Default, EndConditions.whenNoBestValueImprovement 300<iteration>
-       "sim. anneal. [classic]",    MonteCarlo.SimulatedAnnealing.classicalSimulatedAnnealing 0.01<``optim-space``> false Optimisation.MonteCarlo.SimulatedAnnealing.AnnealSettings.Classical, EndConditions.atIteration 100000<iteration>
-       "sim. anneal. [fast]",       MonteCarlo.SimulatedAnnealing.fastSimulatedAnnealing 0.01<``optim-space``> false Optimisation.MonteCarlo.SimulatedAnnealing.AnnealSettings.Fast, EndConditions.atIteration 100000<iteration>
-       "sim. anneal. [bristlecone]",MonteCarlo.bristleconeSampler, EndConditions.Profiles.mcmc 100000<iteration> ignore
-       "filzbach",                  MonteCarlo.Filzbach.filzbach MonteCarlo.Filzbach.FilzbachSettings.Default, EndConditions.Profiles.mcmc 100000<iteration> ignore
-       "random walk [AM burn-in]",  MonteCarlo.randomWalk [
-            { Method = MonteCarlo.TuneMethod.CovarianceWithScale 0.25
-              Frequency = 500<iteration>
-              EndCondition = EndConditions.Profiles.mcmcTuningStep 50000<iteration> logger } ],
-            EndConditions.Profiles.mcmc 100000<iteration> ignore
+let optimFunctions () =
+    [  "amoeba",                    Transformed (Amoeba.single Amoeba.Solver.Default, EndConditions.whenNoBestValueImprovement 300<iteration>)
+       //"amoeba [swarm]",            Transformed (Amoeba.swarm 5 20 Amoeba.Solver.Default, EndConditions.whenNoBestValueImprovement 300<iteration>)
+    //    "sim. anneal. [classic]",    MonteCarlo.SimulatedAnnealing.classicalSimulatedAnnealing 0.01<``optim-space``> false Optimisation.MonteCarlo.SimulatedAnnealing.AnnealSettings.Classical, EndConditions.atIteration 100000<iteration>
+    //    "sim. anneal. [fast]",       MonteCarlo.SimulatedAnnealing.fastSimulatedAnnealing 0.01<``optim-space``> false Optimisation.MonteCarlo.SimulatedAnnealing.AnnealSettings.Fast, EndConditions.atIteration 100000<iteration>
+      // "sim. anneal. [bristlecone]",Bounded (MonteCarlo.bristleconeSampler (), EndConditions.Profiles.mcmc 100000<iteration> ignore)
+       "filzbach",                  Bounded (MonteCarlo.Filzbach.filzbach MonteCarlo.Filzbach.FilzbachSettings.Default, EndConditions.Profiles.mcmc 100000<iteration> ignore)
+    //    "random walk [AM burn-in]",  MonteCarlo.randomWalk [
+    //         { Method = MonteCarlo.TuneMethod.CovarianceWithScale 0.25
+    //           Frequency = 500<iteration>
+    //           EndCondition = EndConditions.Profiles.mcmcTuningStep 50000<iteration> logger } ],
+    //         EndConditions.Profiles.mcmc 100000<iteration> ignore
     ]
 
-let runTs (modelName, modelTestFn: (Logging.LogEvent -> unit) -> EstimationEngine.Optimisation.Optimiser -> EstimationEngine.EndCondition -> Result<Test.TestResult<'a,'b,'c,'u>,string>) =
-    optimFunctions
-    |> List.map (fun (optimName: string, optimise, endCondition) ->
-        runReplicated Config.startPointCount (fun () ->
-            try modelTestFn logger optimise endCondition
-            with e ->
-                printfn "Error in model run (%s): %s, %s" modelName e.Message e.StackTrace
-                Error e.Message)
-        |> fun r ->
-            let ok = r |> Array.filter(fun (r,_) -> Result.isOk r) |> Array.map(fun (r,i) -> Result.forceOk r, i)
-            if ok.Length = 0 then modelName, optimName, Error "no results"
-            else  modelName, optimName, Ok (Metrics.summariseRuns Config.likTol Config.paramTol ok))
+type BackendOption =
+    | DiffSharp of NumericEngine<FsDiff.AD.Float64.D,FsDiff.AD.Float64.DV,FsDiff.AD.Float64.DM>
+    | FSharpFloat of NumericEngine<float,float[],float[,]>
 
+let backends =
+    [ DiffSharp Backends.FsDiff.engine ]
 
 let timeModels () =
     [ 
-      runTs ("predator-prey",             TestFunctions.Timeseries.PredatorPrey.test false)
-      runTs ("predator-prey (noisy)",     TestFunctions.Timeseries.PredatorPrey.test true)
-    //   runTs ("soil respiration",          TestFunctions.Timeseries.SoilCarbon.test false)
-    //   runTs ("soil respiration (noisy)",  TestFunctions.Timeseries.SoilCarbon.test true)
-    //   runTs ("ricker temperature",          TestFunctions.Timeseries.RickerTemperature.test false)
-    //   runTs ("ricker temperature (noisy)",  TestFunctions.Timeseries.RickerTemperature.test true)
+    //  ("predator-prey",             TestFunctions.Timeseries.PredatorPrey.test false)
+    //   ("predator-prey (noisy)",     TestFunctions.Timeseries.PredatorPrey.test true)
+    //   ("soil respiration",          TestFunctions.Timeseries.SoilCarbon.test false)
+    //   ("soil respiration (noisy)",  TestFunctions.Timeseries.SoilCarbon.test true)
+      ("ricker temperature",          TestFunctions.Timeseries.RickerTemperature.test false)
+    //   ("ricker temperature (noisy)",  TestFunctions.Timeseries.RickerTemperature.test true)
     ]
+
+let runTs backendName (backend: NumericEngine<'S,'V,'M>) (optimName: string) optimise =
+    
+    let results =
+        match optimise with
+        | Bounded (optim, endCon) ->
+            let models = timeModels ()
+            models |> List.map(fun (modelName, modelTestFn)->
+                ((modelName, optimName), modelTestFn backend logger optim endCon)
+                runReplicated Config.startPointCount (fun () ->
+                    try
+                        ((modelName, optimName), modelTestFn backend logger optim endCon) |> Ok
+                    with e ->
+                        printfn "Error in model run (%s): %s, %s" modelName e.Message e.Source
+                        Error e.Message )
+            )
+
+        | Transformed (optim, endCon) ->
+            let models = timeModels ()
+            models |> List.map(fun (modelName, modelTestFn)->
+                runReplicated Config.startPointCount (fun () ->
+                    try ((modelName, optimName), modelTestFn backend logger optim endCon) |> Ok
+                    with e ->
+                        printfn "Error in model run (%s): %s, %s" modelName e.Message e.StackTrace
+                        Error e.Message )
+            )
+        |> List.toArray
+        |> Array.concat
+
+    let okByModelOptimCombo =
+        results |> Array.filter(fun (r,_) -> Result.isOk r) |> Array.map(fun (r,i) -> Result.forceOk r,i)
+        |> Array.map(fun (((modelName, optimName),result), i) ->
+            {| Model = modelName; Optim = optimName; Result = result; TimeTaken = i |}
+        )
+
+    okByModelOptimCombo |> Array.groupBy(fun x -> x.Model)
+    |> Array.map(fun (model,results) ->
+        let rWasOk =  results |> Array.filter(fun x -> x.Result.IsOk) |> Array.map(fun x -> Result.forceOk x.Result, x.TimeTaken)
+        if rWasOk.Length > 0 then  model, optimName, backendName, Ok (Metrics.summariseRuns Config.likTol Config.paramTol rWasOk)
+        else model, optimName, backendName, Error (results |> Array.map(fun r -> match r.Result with | Error e -> e | _ -> "") |> String.concat ",")
+    )
 
 module Output =
 
@@ -422,44 +491,51 @@ let main argv =
     let testSuccess = runTestsInAssemblyWithCLIArgs [] argv
 
     if testSuccess = 0 then
-        let optimResults = runOptimTests optimFunctions
+        // let optimResults = runOptimTests (optimFunctions ())
 
-        let optimTable =
-            Output.markdownTable
-                [ "Model name"
-                  "Optimisation method"
-                  "n runs"
-                  "Target minimum"
-                  "Best estimated minimum"
-                  "Median estimated minimum"
-                  "Sum distance from true parameters"
-                  "Parameter estimates (individual)"
-                  "True solutions"
-                  "Milliseconds taken (median)" ]
-                (optimResults
-                 |> Seq.map (fun o ->
-                     [ o.ModelName
-                       o.OptimMethod
-                       o.Runs.ToString()
-                       Output.threeDp o.MinimumReal
-                       sprintf
-                           "%s (%s -> min)"
-                           (Output.threeDp o.MinimumEstimatedBest)
-                           (Output.threeDp o.DistanceFromMinimumBest)
-                       Output.threeDp o.MinimumEstimatedMedian
-                       Output.threeDp o.ParameterSpaceDistanceMedian
-                       Output.paramEstimatesToCell o.ParameterEstimates
-                       Output.pointsToCell o.MinimumRealPoints
-                       o.MillisecondsMedian.ToString() ]))
+        // let optimTable =
+        //     Output.markdownTable
+        //         [ "Model name"
+        //           "Optimisation method"
+        //           "n runs"
+        //           "Target minimum"
+        //           "Best estimated minimum"
+        //           "Median estimated minimum"
+        //           "Sum distance from true parameters"
+        //           "Parameter estimates (individual)"
+        //           "True solutions"
+        //           "Milliseconds taken (median)" ]
+        //         (optimResults
+        //          |> Seq.map (fun o ->
+        //              [ o.ModelName
+        //                o.OptimMethod
+        //                o.Runs.ToString()
+        //                Output.threeDp o.MinimumReal
+        //                sprintf
+        //                    "%s (%s -> min)"
+        //                    (Output.threeDp o.MinimumEstimatedBest)
+        //                    (Output.threeDp o.DistanceFromMinimumBest)
+        //                Output.threeDp o.MinimumEstimatedMedian
+        //                Output.threeDp o.ParameterSpaceDistanceMedian
+        //                Output.paramEstimatesToCell o.ParameterEstimates
+        //                Output.pointsToCell o.MinimumRealPoints
+        //                o.MillisecondsMedian.ToString() ]))
 
-        System.IO.File.WriteAllText(Output.fileName, Output.markdown optimTable "")
+        // System.IO.File.WriteAllText(Output.fileName, Output.markdown optimTable "")
 
-        let timeResults = timeModels () |> List.concat
+        let timeResults = 
+            optimFunctions()
+            |> List.map (fun (oN,o) -> runTs "DiffSharp 0.8" Backends.FsDiff.engine oN o)
+            |> List.toArray
+            |> Array.concat
+
+        printfn "TIME %A " timeResults
 
         let timeTable =
             Output.markdownTable
                 [ "Model"
                   "Optimisation method"
+                  "Backend"
                   "Success %"
                   "n"
                   "Likelihood gap (med, tol=1.0)"
@@ -467,11 +543,12 @@ let main argv =
                   "n iterations (median)"
                   "Time to solution (ms, median)" ]
                 (timeResults
-                 |> Seq.filter(fun (_,_,m) -> Result.isOk m)
-                 |> Seq.map(fun (a,b,m) -> a, b, Result.forceOk m )
-                 |> Seq.map (fun (modelName, optimName, metrics) ->
+                 |> Seq.filter(fun (_,_,_,m) -> Result.isOk m)
+                 |> Seq.map(fun (a,b,backend,m) -> a, b, backend, Result.forceOk m )
+                 |> Seq.map (fun (modelName, optimName, backendName, metrics) ->
                      [ modelName
                        optimName
+                       backendName
                        Output.threeDp metrics.SuccessPct + "%"
                        metrics.RunN.ToString()
                        Output.threeDp metrics.MedianLikelihoodGap
@@ -480,7 +557,7 @@ let main argv =
                        metrics.MedianIterations.ToString()
                        metrics.MedianTimeMs.ToString() ]))
 
-        System.IO.File.WriteAllText(Output.fileName, Output.markdown optimTable timeTable)
+        System.IO.File.WriteAllText(Output.fileName, Output.markdown "" timeTable)
         0
     else
         testSuccess

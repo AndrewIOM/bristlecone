@@ -12,9 +12,9 @@ index: 3
 
 (*** condition: prepare ***)
 #nowarn "211"
-#r "nuget: DiffSharp-cpu, v=1.0.7"
+#r "nuget: FsDiff, 1.0.0-beta2"
 #r "nuget: MathNet.Numerics.FSharp,5.0.0"
-#r "nuget: FSharp.Data,6.6"
+#r "nuget: FSharp.Data,8.2"
 #r "../../src/Bristlecone/bin/Debug/net10.0/Bristlecone.dll"
 #r "../../src/Bristlecone.Dendro/bin/Debug/net10.0/Bristlecone.Dendro.dll"
 
@@ -50,6 +50,8 @@ module Settings =
     let timeZone = "Asia/Yekaterinburg"
     let endWhen = Optimisation.EndConditions.atIteration 1000<iteration>
     let logger = Logging.Console.logger 10<iteration>
+
+    let numeric = Numerics.Backends.FsDiff.engine
 
 
 [<Measure>] type mm
@@ -98,7 +100,7 @@ let hypothesis =
     |> Model.estimateParameter r
     |> Model.estimateParameter Rstar
     |> Model.estimateParameter q
-    |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.Normal (Require.state SR) σx)
+    |> Model.useLikelihoodFunction (ModelLibrary.NegLogLikelihood.Normal Settings.numeric (Require.state SR) σx)
     |> Model.compile
 
 (**
@@ -125,7 +127,7 @@ Some built in time conversions (of the type `ResolutionToModelUnits`) are includ
 `DateMode.Conversion` module within the `Bristlecone.Time` module.
 *)
 
-let engine: EstimationEngine.EstimationEngine<System.DateTime,System.TimeSpan,day,1> =
+let engine =
     Bristlecone.mkContinuous ()
     |> Bristlecone.withConditioning Conditioning.RepeatFirstDataPoint
     |> Bristlecone.withBristleconeOptimiser

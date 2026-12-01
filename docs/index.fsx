@@ -12,9 +12,7 @@ index: 1
 
 (*** condition: prepare ***)
 #nowarn "211"
-#r "nuget: DiffSharp-cpu, v=1.0.7"
-#r "nuget: MathNet.Numerics.FSharp,5.0.0"
-#r "nuget: FSharp.Data,6.6"
+#r "nuget: FsDiff, 1.0.0-beta2"
 #r "../src/Bristlecone/bin/Debug/net10.0/Bristlecone.dll"
 
 (**
@@ -50,6 +48,8 @@ open Bristlecone.Time // Opens time units and time manipulation
 [<Measure>] type millimetre
 [<Measure>] type celsius
 
+let numeric = Numerics.Backends.FsDiff.engine // Choose a numeric engine to use
+
 let hypothesis =
 
     let radius = state<millimetre> "radius"
@@ -65,7 +65,7 @@ let hypothesis =
       let tempResponse = Exponential ( - (tempDiff * tempDiff) / Constant 20.0<celsius ^ 2> )
       P r_max * tempResponse
 
-    let NLL = ModelLibrary.NegLogLikelihood.Normal (Require.state radius) σ
+    let NLL = ModelLibrary.NegLogLikelihood.Normal numeric (Require.state radius) σ
 
     Model.continuous
     |> Model.addRateEquation radius ``dR/dt``

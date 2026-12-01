@@ -12,9 +12,9 @@ index: 2
 
 (*** condition: prepare ***)
 #nowarn "211"
-#r "nuget: DiffSharp-cpu, v=1.0.7"
+#r "nuget: FsDiff, 1.0.0-beta2"
 #r "nuget: MathNet.Numerics.FSharp,5.0.0"
-#r "nuget: FSharp.Data,6.6"
+#r "nuget: FSharp.Data,8.2"
 #r "../../src/Bristlecone/bin/Debug/net10.0/Bristlecone.dll"
 
 #r "nuget: Plotly.NET, 4.2.0"
@@ -35,6 +35,14 @@ an F# script file (.fsx):
 open Bristlecone // Opens Bristlecone core library and estimation engine
 open Bristlecone.Language // Open the language for writing Bristlecone models
 open Bristlecone.Time
+
+(**
+Bristlecone also provides a choice of 'numeric backends'. The default is FsDiff,
+so let's define that here for later use:
+*)
+
+let numEngine = Bristlecone.Numerics.Backends.FsDiff.engine
+
 
 (**### Defining the ecological model
 
@@ -87,8 +95,8 @@ let ``predator-prey`` =
 
     // Likelihood
     let NLL =
-        ModelLibrary.NegLogLikelihood.LogNormal (Require.state H) σH +
-        ModelLibrary.NegLogLikelihood.LogNormal (Require.state L) σL
+        ModelLibrary.NegLogLikelihood.LogNormal numEngine (Require.state H) σH +
+        ModelLibrary.NegLogLikelihood.LogNormal numEngine (Require.state L) σL
 
     Model.empty
     |> Model.addRateEquation H ``dH/dt``
@@ -97,6 +105,8 @@ let ``predator-prey`` =
     |> Model.estimateParameter β
     |> Model.estimateParameter δ
     |> Model.estimateParameter γ
+    |> Model.estimateParameter σH
+    |> Model.estimateParameter σL
     |> Model.useLikelihoodFunction NLL
     |> Model.compile
 
@@ -110,7 +120,7 @@ This engine uses a gradident descent method (Nelder Mead simplex), and a basic
 Runge-Kutta 4 integration method provided by MathNet Numerics.
 *)
 
-let engine: EstimationEngine.EstimationEngine<DatingMethods.Annual,int<year>,year,1> =
+let engine: EstimationEngine.EstimationEngine<FsDiff.AD.Float64.D,FsDiff.AD.Float64.DV,FsDiff.AD.Float64.DM,DatingMethods.Annual,int<year>,year,1,``optim-space``> =
     Bristlecone.mkContinuous ()
     |> Bristlecone.withBristleconeOptimiser
     |> Bristlecone.withConditioning Conditioning.NoConditioning

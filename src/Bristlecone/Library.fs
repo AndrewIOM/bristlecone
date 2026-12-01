@@ -16,6 +16,7 @@ module Bristlecone =
     open Bristlecone.ModelSystem
     open Bristlecone.EstimationEngine
     open Bristlecone.Statistics
+    open Bristlecone.Numerics.Typed
 
     /// <summary>A basic estimation engine for discrete-time equations, using a Nelder-Mead optimiser.</summary>
     let mkDiscrete () =
@@ -26,6 +27,7 @@ module Bristlecone =
           ToModelTime = DateMode.Conversion.CalendarDates.toYears
           InterpolationGlobal = Solver.InterpolationMode.Lower
           InterpolationPerVariable = Map.empty
+          Backend = Numerics.Backends.FsDiff.engine
           Conditioning = Conditioning.NoConditioning }
 
     /// <summary>A basic estimation engine for ordinary differential equations, using a Nelder-Mead optimiser.</summary>
@@ -37,6 +39,7 @@ module Bristlecone =
           ToModelTime = DateMode.Conversion.CalendarDates.toYears
           InterpolationGlobal = Solver.InterpolationMode.Lower
           InterpolationPerVariable = Map.empty
+          Backend = Numerics.Backends.FsDiff.engine
           Conditioning = Conditioning.RepeatFirstDataPoint }
 
 
@@ -46,12 +49,13 @@ module Bristlecone =
     /// <typeparam name="'a"></typeparam>
     /// <typeparam name="'b"></typeparam>
     /// <returns></returns>
-    let withOutput out engine = { engine with LogTo = out }
+    let withOutput out (engine: EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'space>) =
+        { engine with LogTo = out }
 
-    let withTimeConversion<'d, 'd2, 'timespan, 'timespan2, [<Measure>] 'modelTimeUnit, 'o1, [<Measure>] 'o2, [<Measure>] 'u>
+    let withTimeConversion<'S, 'V, 'M, 'd, 'd2, 'timespan, 'timespan2, [<Measure>] 'modelTimeUnit, 'o1, [<Measure>] 'o2, [<Measure>] 'u, [<Measure>] 'optimSpace>
         (fn: DateMode.Conversion.ResolutionToModelUnits<'d2, 'timespan2, 'modelTimeUnit>)
-        (engine: EstimationEngine<'d, 'o1, 'o2, 'u>)
-        : EstimationEngine<'d2, 'timespan2, 'modelTimeUnit, 'u> =
+        (engine: EstimationEngine<'S, 'V, 'M, 'd, 'o1, 'o2, 'u, 'optimSpace>)
+        : EstimationEngine<'S, 'V, 'M, 'd2, 'timespan2, 'modelTimeUnit, 'u, 'optimSpace> =
         { TimeHandling = engine.TimeHandling
           OptimiseWith = engine.OptimiseWith
           LogTo = engine.LogTo
@@ -59,6 +63,7 @@ module Bristlecone =
           ToModelTime = fn
           InterpolationGlobal = engine.InterpolationGlobal
           InterpolationPerVariable = engine.InterpolationPerVariable
+          Backend = engine.Backend
           Conditioning = engine.Conditioning }
 
     let forDailyModel engine =
@@ -69,31 +74,41 @@ module Bristlecone =
 
     /// Use a mersenne twister random number generator
     /// with a specific seed.
-    let withSeed seed engine =
+    let withSeed seed (engine: EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'space>) =
         { engine with
             Random = MathNet.Numerics.Random.MersenneTwister(seed, true) }
 
     /// Use a custom integration method
-    let withContinuousTime t engine =
+    let withContinuousTime t (engine: EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'space>) =
         { engine with
             TimeHandling = Continuous t }
 
     /// Choose how the start point is chosen when solving the model system
     let withConditioning c engine = { engine with Conditioning = c }
 
+    let withCustomOptimisation<'S, 'V, 'M, 'date, 'timespan, [<Measure>] 'modelTimeUnit, [<Measure>] 'state, [<Measure>] 'optimSpace, [<Measure>] 'newSpace>
+        optim
+        (engine: EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'optimSpace>)
+        : EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'newSpace> =
+        { TimeHandling = engine.TimeHandling
+          OptimiseWith = optim
+          LogTo = engine.LogTo
+          Random = engine.Random
+          ToModelTime = engine.ToModelTime
+          InterpolationGlobal = engine.InterpolationGlobal
+          InterpolationPerVariable = engine.InterpolationPerVariable
+          Backend = engine.Backend
+          Conditioning = engine.Conditioning }
+
+    // let withGradientDescent engine =
+    //     withCustomOptimisation (Optimisation.Amoeba.single Optimisation.Amoeba.Solver.Default) engine
+
     let withTunedMCMC tuning engine =
-        { engine with
-            OptimiseWith = Optimisation.MonteCarlo.randomWalk tuning }
+        withCustomOptimisation (Optimisation.MonteCarlo.randomWalk tuning) engine
 
     let withBristleconeOptimiser engine =
-        { engine with
-            OptimiseWith = Optimisation.MonteCarlo.bristleconeSampler }
+        withCustomOptimisation (Optimisation.MonteCarlo.bristleconeSampler ()) engine
 
-    let withGradientDescent engine =
-        { engine with
-            OptimiseWith = Optimisation.Amoeba.single Optimisation.Amoeba.Solver.Default }
-
-    let withCustomOptimisation optim engine = { engine with OptimiseWith = optim }
 
     module internal Fit =
 
@@ -148,7 +163,7 @@ module Bristlecone =
 
     module internal Metadata =
 
-        let genMetadata (conditioned: Solver.Conditioning.Resolved<'date, 'yearType, 'timespan>) timeTaken =
+        let genMetadata (conditioned: Solver.Conditioning.Resolved<'S, 'date, 'yearType, 'timespan>) timeTaken =
             let version = Reflection.Assembly.GetExecutingAssembly().GetName().Version
 
             [ "Bristlecone: version", version.ToString()
@@ -171,37 +186,23 @@ module Bristlecone =
               |> Option.defaultValue ""
               "Fit: time taken (seconds)", sprintf "%f" timeTaken ]
 
-
-    // Temporary helpers until optim-space-transformed can be handled correctly:
-    let private unsafeEraseSpace<'space> =
-        unbox<Parameter.Pool.OptimiserConfig<``optim-space``>>
-
-    let private unsafeEraseSpaceForward<'space> =
-        unbox<Tensors.TypedTensor<Tensors.Vector, ``optim-space-transformed``>>
-
-    let private dynamicVariableKeys (models: ModelSystem.ModelForm<'modelTimeUnit>) =
+    let private dynamicVariableKeys (models: ModelSystem.ModelForm<'S, 'V, 'modelTimeUnit>) =
         match models with
         | ModelForm.DifferenceEqs eqs -> eqs |> Map.keys
         | ModelForm.DifferentialEqs eqs -> eqs |> Map.keys
 
     /// Convert a list of optimiser-space solutions into real-space solutions
     let internal toRealSpaceSolutions
-        (config: Parameter.Pool.AnyOptimiserConfig)
-        (solutions: Solution list)
+        (numEngine: Numerics.NumericEngine<'S, 'V, 'M>)
+        (config: Parameter.Pool.OptimiserConfig<'S, 'V, 'space>)
+        (solutions: Solution<'space> list)
         : (float<``-logL``> * float<``parameter``>[]) list =
+        solutions
+        |> List.map (fun (ll, pointOptSpace) ->
+            let realVec =
+                config.Compiled.Forward(pointOptSpace |> ofVector numEngine.vectorBackend numEngine.vectorAccess)
 
-        match config with
-        | Parameter.Pool.DetachedConfig cfg ->
-            solutions
-            |> List.map (fun (ll, pointOptSpace) ->
-                let realVec = cfg.Compiled.Forward pointOptSpace
-                ll, realVec |> Tensors.Typed.toFloatArray)
-
-        | Parameter.Pool.TransformedConfig cfg ->
-            solutions
-            |> List.map (fun (ll, pointOptSpace) ->
-                let realVec = cfg.Compiled.Forward(unsafeEraseSpaceForward pointOptSpace)
-                ll, realVec |> Tensors.Typed.toFloatArray)
+            ll, realVec |> Vector.toArrayFloat numEngine.scalarBackend)
 
     let internal validateEnvData expectedKeys actualMap =
         let expectedSet = expectedKeys |> Set.ofList
@@ -217,8 +218,8 @@ module Bristlecone =
                 (Map.keys actualMap)
 
     let internal validateConditionedStartData
-        (conditioned: Solver.Conditioning.Resolved<_, _, _>)
-        (initialisers: CodedMap<Initialiser<state>>)
+        (conditioned: Solver.Conditioning.Resolved<'S, _, _, _>)
+        (initialisers: CodedMap<Initialiser<'S, 'V, state>>)
         equationKeys
         =
         let conditionedStates =
@@ -262,10 +263,10 @@ module Bristlecone =
     /// <param name="model"></param>
     /// <returns></returns>
     let tryFit
-        (engine: EstimationEngine<'date, 'timespan, 'modelTimeUnit, 'stateUnit>)
-        endCondition
+        (engine: EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'stateUnit, 'optimSpace>)
+        (endCondition: EndCondition<'optimSpace>)
         (observedSeries: CodedMap<TimeSeries<float<'stateUnit>, 'date, 'yearType, 'timespan>>)
-        (model: ModelSystem<'modelTimeUnit>)
+        (model: ModelSystem<'S, 'V, 'modelTimeUnit>)
         =
 
         let resultId = Guid.NewGuid()
@@ -317,6 +318,7 @@ module Bristlecone =
 
             let conditioned =
                 Solver.Conditioning.resolve
+                    (ofScalar engine.Backend.scalarBackend)
                     engine.Conditioning
                     observedOnCommonTimeline
                     exogenousOnCommonTimeline
@@ -330,13 +332,10 @@ module Bristlecone =
 
             engine.LogTo
             <| GeneralEvent(
-                if conditioned.StatesObservedForSolver.Keys.IsEmpty then
-                    sprintf "No states were observed (no stated conditioned with data)."
-                else
-                    sprintf
-                        "Time-series (conditioned) start at %A with resolution %A."
-                        conditioned.StatesObservedForSolver.StartDate
-                        (conditioned.StatesObservedForSolver |> TimeFrame.resolution)
+                sprintf
+                    "Time-series (conditioned) start at %A with resolution %A."
+                    conditioned.StatesObservedForSolver.StartDate
+                    (conditioned.StatesObservedForSolver |> TimeFrame.resolution)
             )
 
             // Log out variables
@@ -367,6 +366,7 @@ module Bristlecone =
             // 4. Compile solver (auto‑selects discrete/differential)
             let solver stepType =
                 Solver.SolverCompiler.compile
+                    engine.Backend
                     engine.LogTo
                     engine.ToModelTime
                     model.Equations
@@ -381,19 +381,7 @@ module Bristlecone =
 
             // A centralised transform for parameters between point and parameter space.
             let optimConfig =
-                match engine.OptimiseWith with
-                | Optimisation.InDetachedSpace _ ->
-                    Parameter.Pool.DetachedConfig(Parameter.Pool.toOptimiserConfigBounded model.Parameters)
-                | Optimisation.InTransformedSpace _ ->
-                    Parameter.Pool.TransformedConfig(Parameter.Pool.toOptimiserConfigTransformed model.Parameters)
-
-            let optimise =
-                match engine.OptimiseWith, optimConfig with
-                | Optimisation.InDetachedSpace optim, Parameter.Pool.DetachedConfig cfg ->
-                    optim engine.Random engine.LogTo endCondition cfg.Domain None
-                | Optimisation.InTransformedSpace optim, Parameter.Pool.TransformedConfig cfg ->
-                    optim engine.Random engine.LogTo endCondition (unsafeEraseSpace cfg).Domain None
-                | _ -> invalidOp "Mode/config mismatch"
+                engine.OptimiseWith.MakeTransformToSpace engine.Backend model.Parameters
 
             let obsDataForObjective =
                 Solver.Conditioning.toObservationData conditioned.ObservedForPairing
@@ -405,36 +393,68 @@ module Bristlecone =
 
             engine.LogTo <| GeneralEvent(sprintf "Observation times: %A." obsTimes)
 
+            let constants = Scalar.constants engine.Backend
+
             let objective =
                 Objective.create
-                    model.NegLogLikelihood
+                    engine.Backend.scalarBackend
+                    model.NegLogLikelihood.Evaluate
                     model.Measures
                     (solver (Solver.StepType.External obsTimes))
                     optimConfig
-                    obsDataForObjective
+                    (constants.invalid |> Scalar.retype)
+                    (obsDataForObjective
+                     |> Map.map (fun _ v -> ofVector engine.Backend.vectorBackend engine.Backend.vectorAccess v))
 
-            let result, timeTaken = measureTime (fun _ -> objective |> optimise)
+            // The boundary between generic numeric space and float-space (NB optimisers work on float-space).
+            let evaluator (fn: EstimationEngine.Objective<'S, 'V, 'space>) : Optimisation.EvaluateObjective<'space> =
+                { Evaluate =
+                    fun p ->
+                        p
+                        |> ofVector engine.Backend.vectorBackend engine.Backend.vectorAccess
+                        |> fn
+                        |> Scalar.toFloat
+                  Gradient = fun p -> failwith "gradients unavailable" // TODO
+                  EvaluateVectorised = fun p -> failwith "vectorised objective unavailable" // TODO
+                }
+
+            let optimise =
+                engine.OptimiseWith.Optimise engine.Random engine.LogTo endCondition optimConfig.Domain None
+
+            let result, timeTaken = measureTime (fun _ -> objective |> evaluator |> optimise)
 
             let lowestLikelihood, bestPoint =
                 match result |> Optimisation.Optimiser.tryGetSolution with
                 | Some sol -> sol
                 | None -> failwith "The optimisation algorithm did not return any results."
 
+            let bestPointVec =
+                ofVector engine.Backend.vectorBackend engine.Backend.vectorAccess bestPoint
+
             let estimatedSeries =
                 Objective.createPredictor
+                    (constants.invalid |> Scalar.retype)
                     model.Measures
                     (solver (Solver.StepType.External obsTimes))
                     optimConfig
-                    bestPoint
+                    bestPointVec
 
             let estimatedHighRes =
-                Objective.createPredictor model.Measures (solver Solver.StepType.Internal) optimConfig bestPoint
+                Objective.createPredictor
+                    (constants.invalid |> Scalar.retype)
+                    model.Measures
+                    (solver Solver.StepType.Internal)
+                    optimConfig
+                    bestPointVec
 
             let paired =
                 conditioned.ObservedForPairing.Series
                 |> Map.filter (fun key _ -> estimatedSeries |> Map.containsKey key)
                 |> Map.map (fun k observedSeries ->
-                    let expected = estimatedSeries |> Map.find k |> Tensors.Typed.toFloatArray
+                    let expected =
+                        estimatedSeries
+                        |> Map.find k
+                        |> Vector.toArrayFloat engine.Backend.scalarBackend
 
                     observedSeries
                     |> TimeSeries.toObservations
@@ -445,15 +465,17 @@ module Bristlecone =
                          d))
                     |> TimeSeries.fromObservations observedSeries.DateMode)
 
-            let bestPoint =
-                match optimConfig with
-                | Parameter.Pool.DetachedConfig o -> o.Compiled.Forward bestPoint
-                | Parameter.Pool.TransformedConfig o -> o.Compiled.Forward(unbox bestPoint) // TODO Remove unbox
+            let bestPoint = optimConfig.Compiled.Forward bestPointVec
 
-            let bestPointPool = Parameter.Pool.fromRealVector bestPoint model.Parameters
+            let bestPointPool =
+                Parameter.Pool.fromRealVector
+                    (bestPoint |> Vector.toArrayFloat engine.Backend.scalarBackend)
+                    model.Parameters
 
             let estimatedHighResFloat =
-                estimatedHighRes |> Map.map (fun _ v -> v |> Tensors.Typed.toFloatArray) |> Some
+                estimatedHighRes
+                |> Map.map (fun _ v -> v |> Vector.toArrayFloat engine.Backend.scalarBackend)
+                |> Some
 
             engine.LogTo CompleteEvent
 
@@ -463,7 +485,7 @@ module Bristlecone =
                     { ComponentName = r.Component
                       StageName = r.Stage
                       ReplicateNumber = r.Replicate
-                      Results = r.Results |> toRealSpaceSolutions optimConfig })
+                      Results = r.Results |> toRealSpaceSolutions engine.Backend optimConfig })
 
             let metadata = Metadata.genMetadata conditioned timeTaken
 
@@ -483,8 +505,178 @@ module Bristlecone =
     /// <param name="timeSeriesData">Time-series dataset that contains a series for each equation in the model system.</param>
     /// <param name="model">A model system of equations, likelihood function, estimatible parameters, and optional measures.</param>
     /// <returns>The result of the model-fitting procedure. If an error occurs, throws an exception.</returns>
-    let fit engine endCondition timeSeriesData (model: ModelSystem<'modelTimeUnit>) =
+    let fit engine endCondition timeSeriesData (model: ModelSystem<'S, 'V, 'modelTimeUnit>) =
         tryFit engine endCondition timeSeriesData model |> Result.forceOk
+
+    /// Simulate a model given the specified parameters.
+    /// Given a time, current state, and forcing data, will step
+    /// one time increment.
+    /// If unestimated, draws parameters from the distribution.
+    let simulate
+        (simulationEngine: SimulationEngine<'date, 'timespan, 'modelUnit, 'S, 'V, 'M>)
+        (model: ModelSystem<'S, 'V, 'modelUnit>)
+        (startDate: 'date)
+        (envData: TimeFrame.TimeFrame<float<``environment``>, 'date, 'timeunit, 'timespan> option)
+        =
+
+        // Parameters are assumed to be unestimated.
+        let paramValues =
+            model.Parameters
+            |> Parameter.Pool.toOptimiserConfigBounded simulationEngine.NumEngine
+            |> fun o -> o.Domain
+            |> Array.map (fun (mi, ma, _) -> mi * 1.<``parameter`` / ``optim-space``>) // TODO Somehow sample from domain.
+            |> Numerics.Typed.ofVector simulationEngine.NumEngine.vectorBackend simulationEngine.NumEngine.vectorAccess
+
+        // Simulations run on model time = internal time index
+        let factorToIndex =
+            LanguagePrimitives.FloatWithMeasure<'modelUnit / ``time index``> 1.
+
+        let factorFromIndex =
+            LanguagePrimitives.FloatWithMeasure<``time index`` / 'modelUnit> 1.
+
+        let eqs = Solver.TimeWrapping.wrapModelForm factorToIndex model.Equations
+
+        // Setup environment data
+        let getInteroplateMode key =
+            simulationEngine.InteroplateModeFor
+            |> Map.tryFind key
+            |> Option.defaultValue simulationEngine.InterpolateMode
+
+        let interpFunction =
+            function
+            | Solver.Exact -> TimeIndex.IndexMode.Exact
+            | Solver.Lower -> TimeIndex.IndexMode.Interpolate Statistics.Interpolate.lower
+            | Solver.Linear -> TimeIndex.IndexMode.Interpolate Statistics.Interpolate.bilinear
+
+        let eraseModelUnit (x: float<'modelTimeUnit>) : float<1> = Units.retype x
+
+        let envIndex =
+            envData
+            |> Option.map (fun f ->
+                f.Series
+                |> Map.map (fun sc v ->
+                    let mode = sc |> getInteroplateMode |> interpFunction
+                    TimeIndex.TimeIndex(startDate, simulationEngine.ResolutionToModelUnits >> eraseModelUnit, mode, v)))
+            |> Option.defaultValue Map.empty
+
+        // Make a runner that does a single step in time, either
+        // continuous or discrete time.
+        let runner =
+            match simulationEngine.TimeHandling with
+            | Discrete ->
+                match eqs with
+                | DifferenceEqs(eqs: CodedMap<StateEquation<'S, 'V, ``time index``>>) ->
+                    fun state (t: float<'modelUnit>) ->
+                        // t = time of current state in units since baseline (i.e. 0 for first step).
+                        // This is so the environment can be looked up, and t is correct if used.
+
+                        let tIndex: float<``time index``> = t * factorFromIndex
+
+                        let tEnv =
+                            envIndex
+                            |> Map.map (fun _ ts ->
+                                ts.Item tIndex
+                                |> Numerics.Typed.ofScalar simulationEngine.NumEngine.scalarBackend)
+
+                        let result =
+                            Solver.SolverRunners.DiscreteTime.stepOnce
+                                eqs
+                                paramValues
+                                tEnv
+                                (t * factorFromIndex
+                                 |> Numerics.Typed.ofScalar simulationEngine.NumEngine.scalarBackend)
+                                state
+                        // TODO Add measures here.
+                        result, t + LanguagePrimitives.FloatWithMeasure<'modelTime> 1.
+                | _ -> failwith "Mismatch between model time and "
+            | Continuous i ->
+
+                match eqs with
+                | DifferentialEqs eqs ->
+
+                    fun state (t: float<'modelUnit>) -> // Time since baseline?
+
+                        let newTime = t + LanguagePrimitives.FloatWithMeasure<'modelTime> 1.
+                        let timeline = [| t * factorFromIndex; newTime * factorFromIndex |]
+
+                        let output =
+                            Solver.SolverRunners.DifferentialTime.fixedRunner
+                                simulationEngine.NumEngine
+                                eqs
+                                i
+                                timeline
+                                envIndex
+                                (fun _ -> state)
+                                paramValues
+
+                        let constants = Scalar.constants simulationEngine.NumEngine
+
+                        match output with
+                        | Solver.Paired p ->
+                            let r =
+                                p
+                                |> Map.map (fun _ series ->
+                                    series
+                                    |> Array.map snd
+                                    |> Vector.ofArray
+                                        simulationEngine.NumEngine.vectorBackend
+                                        simulationEngine.NumEngine.vectorAccess)
+
+                            let measured =
+                                Objective.measure
+                                    model.Measures
+                                    paramValues
+                                    r
+                                    state
+                                    (constants.invalid |> Scalar.retype)
+
+                            let lastState =
+                                measured
+                                |> Map.map (fun _ v ->
+                                    v
+                                    |> Vector.itemAt simulationEngine.NumEngine.scalarBackend (Vector.length v - 1))
+
+                            lastState, newTime
+
+                        | Solver.Unpaired(t, p) ->
+                            let measured =
+                                Objective.measure
+                                    model.Measures
+                                    paramValues
+                                    p
+                                    state
+                                    (constants.invalid |> Scalar.retype)
+
+                            let lastState =
+                                measured
+                                |> Map.map (fun _ v ->
+                                    v
+                                    |> Vector.itemAt simulationEngine.NumEngine.scalarBackend (Vector.length v - 1))
+
+                            lastState, newTime
+
+                | _ -> failwith "Mismatch of engine vs model time mode (differential vs discrete time)."
+
+        runner
+
+    /// <summary>Run a model simulation from time zero until endTime.</summary>
+    let simulateAll
+        (endTime: float<'modelUnit>)
+        initialState
+        (simulationEngine: SimulationEngine<'date, 'timespan, 'modelUnit, 'S, 'V, 'M>)
+        (model: ModelSystem<'S, 'V, 'modelUnit>)
+        (startDate: 'date)
+        (envData: TimeFrame.TimeFrame<float<``environment``>, 'date, 'timeunit, 'timespan> option)
+        =
+
+        let run = simulate simulationEngine model startDate envData
+        let t0 = LanguagePrimitives.FloatWithMeasure<'modelUnit> 0.
+        let one = LanguagePrimitives.FloatWithMeasure<'modelUnit> 1.
+        let timeline = [ t0..one .. endTime - one ]
+
+        List.scan (fun (state, _) currentTime -> run state ((currentTime |> float) * one)) (initialState, t0) timeline
+        |> List.tail
+
 
     open Test
 
@@ -500,10 +692,10 @@ module Bristlecone =
     /// It is wrapped in an F# Result, indicating if the procedure
     /// was successful or not.</returns>
     let tryTestModel
-        (engine: EstimationEngine<'date, 'timespan, 'modelTimeUnit, 'state>)
-        endCondition
+        (engine: EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'optimSpace>)
+        (endCondition: EndCondition<'optimSpace>)
         (settings: Test.TestSettings<'state, 'date, 'timeunit, 'timespan>)
-        (model: ModelSystem<'modelTimeUnit>)
+        (model: ModelSystem<'S, 'V, 'modelTimeUnit>)
         =
 
         engine.LogTo <| GeneralEvent "Attempting to generate parameter set."
@@ -537,14 +729,19 @@ module Bristlecone =
             engine.LogTo <| GeneralEvent(sprintf "Dataset is %A" mergedData)
 
             engine.LogTo
-            <| GeneralEvent(sprintf "Parameters to test are %A" (trueParamPool |> Parameter.Pool.toTensorWithKeysReal))
+            <| GeneralEvent(
+                sprintf
+                    "Parameters to test are %A"
+                    (trueParamPool |> Parameter.Pool.toVectorWithKeysReal engine.Backend)
+            )
+
+            let fakeEngine = engine |> withCustomOptimisation (Optimisation.None.none ())
 
             // Fit with true parameters (no optimisation)
             let! realEstimate =
                 tryFit
-                    { engine with
-                        OptimiseWith = Optimisation.None.none }
-                    endCondition
+                    fakeEngine
+                    (Optimisation.EndConditions.atIteration 0<iteration>)
                     mergedData
                     { model with
                         Parameters = Parameter.Pool.fromEstimated trueParamPool }
@@ -597,10 +794,10 @@ module Bristlecone =
     /// <param name="model">The model system to test against the estimation engine.</param>
     /// <returns>A test result that indicates differences between the expected and actual fit.</returns>
     let testModel
-        (engine: EstimationEngine<'date, 'timespan, 'modelTimeUnit, 'state>)
+        (engine: EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'optimSpace>)
         endCondition
         (settings: TestSettings<'state, 'date, 'yearUnit, 'timespan>)
-        (model: ModelSystem<'modelTimeUnit>)
+        (model: ModelSystem<'S, 'V, 'modelTimeUnit>)
         =
         tryTestModel engine endCondition settings model |> Result.forceOk
 
@@ -612,10 +809,10 @@ module Bristlecone =
     /// <param name="series">Time-series to fit with model</param>
     /// <returns>A list of estimation results (one for each bootstrap) for further analysis</returns>
     let bootstrap
-        (engine: EstimationEngine.EstimationEngine<'date, 'timespan, 'modelTimeUnit, 1>)
-        (endCondition: EndCondition)
+        (engine: EstimationEngine.EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 1, 'optimSpace>)
+        (endCondition: EndCondition<'space>)
         bootstrapCount
-        (model: ModelSystem<'modelTimeUnit>)
+        (model: ModelSystem<'S, 'V, 'modelTimeUnit>)
         (series: Map<ShortCode.ShortCode, TimeSeries.TimeSeries<float, 'date, 'timeunit, 'timespan>>)
         =
         let rec bootstrap
@@ -655,7 +852,7 @@ module Bristlecone =
     /// <returns>A time-series for each variable containing a step-ahead prediction</returns>
     let oneStepAhead
         engine
-        (hypothesis: ModelSystem<'modelTimeUnit>)
+        (hypothesis: ModelSystem<'S, 'V, 'modelTimeUnit>)
         preTransform
         (timeSeries: Map<ShortCode.ShortCode, TimeSeries.TimeSeries<float, 'date, 'timeunit, 'timespan>>)
         estimatedTheta
@@ -672,7 +869,7 @@ module Bristlecone =
             let est =
                 fit
                     (engine
-                     |> withCustomOptimisation Optimisation.None.none
+                     |> withCustomOptimisation (Optimisation.None.none ())
                      |> withConditioning Conditioning.RepeatFirstDataPoint)
                     (Optimisation.EndConditions.atIteration 0<iteration>)
                     dataset

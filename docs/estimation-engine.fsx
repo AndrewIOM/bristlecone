@@ -12,6 +12,7 @@ index: 3
 
 (*** condition: prepare ***)
 #nowarn "211"
+#r "nuget: FsDiff, 1.0.0-beta2"
 #r "../src/Bristlecone/bin/Debug/net10.0/Bristlecone.dll"
 (*** condition: fsx ***)
 #if FSX
@@ -65,7 +66,7 @@ Bristlecone includes a classical Runge-Kutta integrator as the default for conti
 Example:
 *)
 
-let engine: EstimationEngine.EstimationEngine<System.DateTime,System.TimeSpan,Time.year,1> =
+let engine: EstimationEngine.EstimationEngine<FsDiff.AD.Float64.D,FsDiff.AD.Float64.DV,FsDiff.AD.Float64.DM,System.DateTime,System.TimeSpan,Time.year,1,``optim-space-transformed``> =
     Bristlecone.mkContinuous ()
 
 (**
@@ -95,7 +96,7 @@ Convenience functions include:
 Example:
 *)
 
-engine |> Bristlecone.withCustomOptimisation Optimisation.MonteCarlo.``Adaptive-Metropolis-within Gibbs``
+engine |> Bristlecone.withCustomOptimisation (Optimisation.MonteCarlo.``Adaptive-Metropolis-within Gibbs`` ())
 
 (**
 
@@ -123,7 +124,7 @@ To link your model and data time, the Bristlecone builders contains a `Bristleco
 For example, the below conversion makes an estimation engine that can directly consume a model that is defined in monthly resolution, and requires data defined in standard .NET `DateTime` times.
 *)
 
-let forMonthlyModel: EstimationEngine.EstimationEngine<System.DateTime,System.TimeSpan,Time.month,1> =
+let forMonthlyModel: EstimationEngine.EstimationEngine<FsDiff.AD.Float64.D,FsDiff.AD.Float64.DV,FsDiff.AD.Float64.DM,System.DateTime,System.TimeSpan,Time.month,1,``optim-space-transformed``> =
     Bristlecone.mkDiscrete ()
     |> Bristlecone.withTimeConversion Time.DateMode.Conversion.CalendarDates.toMonths
 
@@ -150,7 +151,7 @@ traces during optimisation.
 ### Example: continuous time with Nelder-Mead optimisation
 *)
 
-let engine2: EstimationEngine.EstimationEngine<Time.DatingMethods.Annual,int<Time.year>,Time.year,1> =
+let engine2: EstimationEngine.EstimationEngine<FsDiff.AD.Float64.D,FsDiff.AD.Float64.DV,FsDiff.AD.Float64.DM,Time.DatingMethods.Annual,int<Time.year>,Time.year,1,``optim-space-transformed``> =
     Bristlecone.mkContinuous ()
     |> Bristlecone.withCustomOptimisation (Optimisation.Amoeba.swarm 10 20 Optimisation.Amoeba.Solver.Default)
     |> Bristlecone.withConditioning Conditioning.NoConditioning

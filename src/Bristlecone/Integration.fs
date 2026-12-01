@@ -6,7 +6,7 @@ module Base =
 
     open Bristlecone
     open Bristlecone.Time
-    open Bristlecone.Tensors
+    open Bristlecone.Numerics.Typed
     open Bristlecone.EstimationEngine
     open Bristlecone.ModelSystem
 
@@ -20,19 +20,48 @@ module Base =
 
         variableCodes |> Array.map (fun k -> k, fakeSeries) |> Map.ofArray
 
+    // Merge helpers (typed, AD-safe)
+    let inline injectStatesIntoContext
+        atomicBackend
+        (newValues: FsVector<'S, 'V, ModelSystem.state>)
+        (newValueKeys: ShortCode.ShortCode[])
+        (environment: CodedMap<FsScalar<'S, ModelSystem.``environment``>>)
+        : Map<ShortCode.ShortCode, FsScalar<'S, environment>> =
+
+        // Extract typed scalars from the vector without converting to float
+        let scalars = newValues |> Vector.retype |> Vector.toArray atomicBackend
+        let merged = Array.zip newValueKeys scalars |> Map.ofArray
+
+        environment
+        |> Map.map (fun k v -> Map.tryFind k merged |> Option.defaultValue v)
+
+    let inline overlayExogenousAtTime
+        atomicBackend
+        (timeIdx: int)
+        (externalEnv: CodedMap<FsVector<'S, 'V, ``environment``>>)
+        (currentEnv: CodedMap<FsScalar<'S, ``environment``>>)
+        =
+
+        currentEnv
+        |> Map.map (fun k v ->
+            match Map.tryFind k externalEnv with
+            | Some vec -> Vector.itemAt atomicBackend timeIdx vec
+            | None -> v)
+
     /// Scaffolds an AD-aware function that bakes in the current parameter
     /// set, and only requires the current time and state on any calculation.
     /// Because of the way in which external environment variables are inserted,
     /// the function should only be run at times as specified in tInitial, tEnd,
     /// and tStep.
     let makeCompiledFunctionForIntegration
-        (tInitial: float<'modelTime ``time index``>)
-        (tEnd: float<'modelTime ``time index``>)
-        (tStep: float<'modelTime ``time index``>)
-        (externalEnv: CodedMap<TimeIndex.TimeIndex<float<``environment``>, 'date, 'timeunit, 'timespan, 'modelTime>>)
-        (initialStateFn: TypedTensor<Vector, ``parameter``> -> CodedMap<TypedTensor<Scalar, state>>)
-        (modelMap: CodedMap<TensorODE>)
-        : EstimationEngine.UnparameterisedRHS =
+        (numBackend: Numerics.NumericEngine<'S, 'V, 'M>)
+        (tInitial: float<``time index``>)
+        (tEnd: float<``time index``>)
+        (tStep: float<``time index``>)
+        (externalEnv: CodedMap<TimeIndex.TimeIndex<float<``environment``>, 'date, 'timeunit, 'timespan, 1>>)
+        (initialStateFn: FsVector<'S, 'V, ``parameter``> -> CodedMap<FsScalar<'S, state>>)
+        (modelMap: ModelEquations<'S, 'V>)
+        : EstimationEngine.UnparameterisedRHS<'S, 'V> =
 
         // STAGE 1. Static scaffolding.
 
@@ -42,85 +71,46 @@ module Base =
         // Precompute external env timeline (constant, non-diff)
         let timeline = [| tInitial..tStep..tEnd |]
 
-        let externalEnvTensors: CodedMap<TypedTensor<Vector, ``environment``>> =
+        let externalEnvTensors: CodedMap<FsVector<'S, 'V, ``environment``>> =
             externalEnv
-            |> Map.map (fun _ ti -> timeline |> Array.map (fun t -> ti.[t]) |> Typed.ofVector)
+            |> Map.map (fun _ ti ->
+                timeline
+                |> Array.map (fun t -> ti.[t])
+                |> ofVector numBackend.vectorBackend numBackend.vectorAccess)
 
-        // Merge helpers (typed, AD-safe)
-        let inline injectStatesIntoContext
-            (newValues: TypedTensor<Vector, ModelSystem.state>)
-            (newValueKeys: ShortCode.ShortCode[])
-            (environment: CodedMap<TypedTensor<Scalar, ModelSystem.``environment``>>)
-            =
-
-            // Extract typed scalars from the vector without converting to float
-            let scalars =
-                [| for i in 0 .. newValues.Value.shape.[0] - 1 ->
-                       match Tensors.tryAsScalar<``environment``> newValues.Value.[i] with
-                       | Some s -> s
-                       | None -> invalidOp "Expected scalar when injecting dynamic variables" |]
-
-            let merged = Array.zip newValueKeys scalars |> Map.ofArray
-
-            environment
-            |> Map.map (fun k v -> Map.tryFind k merged |> Option.defaultValue v)
-
-        let inline overlayExogenousAtTime
-            (timeIdx: int)
-            (externalEnv: CodedMap<TypedTensor<Vector, ``environment``>>)
-            (currentEnv: CodedMap<TypedTensor<Scalar, ``environment``>>)
-            =
-
-            currentEnv
-            |> Map.map (fun k v ->
-                match Map.tryFind k externalEnv with
-                | Some vec ->
-                    match tryAsScalar<``environment``> vec.Value.[timeIdx] with
-                    | Some s -> s
-                    | None -> invalidOp "Expected scalar from external environment vector"
-                | None -> v)
-
-        let tInitial = tInitial |> Typed.ofScalar
-        let tStep = tStep |> Typed.ofScalar
+        let tInitial = tInitial |> ofScalar numBackend.scalarBackend
+        let tStep = tStep |> ofScalar numBackend.scalarBackend
 
         // Read in environment values from external environment series.
         let baselineEnv =
             Map.keys externalEnvTensors
             |> Seq.map (fun k ->
                 match Map.tryFind k externalEnvTensors with
-                | Some vec ->
-                    match tryAsScalar<``environment``> vec.Value.[0] with
-                    | Some s -> k, s
-                    | None -> invalidOp "Expected scalar from external environment vector"
+                | Some vec -> k, Vector.itemAt numBackend.scalarBackend 0 vec
                 | None -> failwithf "Could not assign initial value to state / environment %s" k.Value)
             |> Map.ofSeq
 
         // STAGE 2. Make a parameter-specific concrete RHS.
-        fun (parameters: TypedTensor<Vector, ``parameter``>) ->
+        fun (parameters: FsVector<'S, 'V, ``parameter``>) ->
 
             // Initial state may be parameter-dependent
-            let initialState =
-                initialStateFn parameters
-                |> Map.map (fun _ v -> v.Value |> Tensors.tryAsScalar<environment> |> Option.get)
+            let initialState = initialStateFn parameters |> Map.map (fun _ v -> Scalar.retype v)
 
             // The bound RHS now closes over `parameters` but reuses all static prep
-            fun (t: TypedTensor<Scalar, ``time index``>) (x: TypedTensor<Vector, ModelSystem.state>) ->
+            fun (t: FsScalar<'S, ``time index``>) (x: FsVector<'S, 'V, ModelSystem.state>) ->
 
-                let idx = int ((t.Value - tInitial.Value) / tStep.Value)
+                let idx = ((t - tInitial) / tStep) |> Scalar.toFloat |> Units.floatToInt
 
                 let env =
                     baselineEnv
-                    |> overlayExogenousAtTime idx externalEnvTensors
+                    |> overlayExogenousAtTime numBackend.scalarBackend idx externalEnvTensors
                     |> Map.fold (fun acc k v -> Map.add k v acc) initialState
-                    |> injectStatesIntoContext x modelKeys
+                    |> injectStatesIntoContext numBackend.scalarBackend x modelKeys
 
                 // Compute derivatives for all variables
                 modelEqs
                 |> Array.mapi (fun i m ->
-                    let xi =
-                        Tensors.tryAsScalar x.Value.[i]
-                        |> Option.defaultWith (fun () -> invalidOp "Expected scalar state component")
-
+                    let xi = Vector.itemAt numBackend.scalarBackend i x
                     modelKeys.[i], m parameters env t xi)
                 |> Map.ofArray
 
@@ -129,131 +119,98 @@ module RungeKutta =
 
     open Bristlecone
     open Bristlecone.Time
-    open DiffSharp
-    open Tensors
+    open Bristlecone.Numerics.Typed
+    open Bristlecone.Numerics
 
-    let private two = allocateTensor 2.0
-    let private six = allocateTensor 6.0
-
+    // TODO allocates 2 and 6 on each rk4 run.
     let private rk4Core
-        (tInitial: TypedTensor<Scalar, ``time index``>)
+        numEngine
+        (tInitial: FsScalar<'S, ``time index``>)
         (steps: int)
-        (dt: Tensor)
-        (y0: Tensor)
-        (f: Tensor -> Tensor -> Tensor)
-        =
+        (dt: FsScalar<'S, ``time index``>)
+        (y0: FsVector<'S, 'V, 'su>)
+        (f: FsScalar<'S, ``time index``> -> FsVector<'S, 'V, 'su> -> FsVector<'S, 'V, 'su / ``time index``>)
+        : FsMatrix<'S, 'M, 'su> =
+
+        let two =
+            tInitial.Backend.atomic.constants.two |> Typed.Scalar.ofRaw tInitial.Backend
+
+        let six =
+            tInitial.Backend.atomic.constants.six |> Typed.Scalar.ofRaw tInitial.Backend
 
         let mutable t = tInitial
         let mutable y = y0
-        let outputs = ResizeArray<Tensor>()
+        let outputs = ResizeArray<FsVector<'S, 'V, 'su>>()
         outputs.Add y
         let halfDt = dt / two
         let sixthDt = dt / six
-        let dtScalar = Tensors.asScalar dt
 
         for _ in 1..steps do
-            let k1 = f t.Value y
-            let k2 = f (t.Value + halfDt) (y + halfDt * k1)
-            let k3 = f (t.Value + halfDt) (y + halfDt * k2)
-            let k4 = f (t.Value + dt) (y + dt * k3)
-            y <- y + sixthDt * (k1 + two * k2 + two * k3 + k4)
-            t <- Tensors.Typed.addScalar t dtScalar
+            let k1 = f t y
+            let k2 = f (t + halfDt) (y + k1 * halfDt)
+            let k3 = f (t + halfDt) (y + k2 * halfDt)
+            let k4 = f (t + dt) (y + k3 * dt)
+            y <- y + (k4 + k1 + k2 * two + k3 * two) * sixthDt
+            t <- t + dt
             outputs.Add y
 
-        dsharp.stack outputs
+        Numerics.Stats.stack2D numEngine (outputs.ToArray())
 
     let rk4WithStepCount
-        (tInitial: TypedTensor<Scalar, ``time index``>)
-        (tFinal: TypedTensor<Scalar, ``time index``>)
+        numEngine
+        (tInitial: FsScalar<'S, ``time index``>)
+        (tFinal: FsScalar<'S, ``time index``>)
         (steps: int)
-        (y0: Tensor)
-        (f: Tensor -> Tensor -> Tensor)
+        (y0: FsVector<'S, 'V, 's>)
+        (f: FsScalar<'S, ``time index``> -> FsVector<'S, 'V, 's> -> FsVector<'S, 'V, 's / ``time index``>)
         =
-        let dt = (tFinal.Value - tInitial.Value) / allocateTensor (float steps)
-        rk4Core tInitial steps dt y0 f
+        let dt = (tFinal - tInitial) / ofScalar tInitial.Backend (float steps)
+        rk4Core numEngine tInitial steps dt y0 f
 
     let rk4WithStepWidth
-        (tInitial: TypedTensor<Scalar, ``time index``>)
-        (tFinal: TypedTensor<Scalar, ``time index``>)
-        (dt: TypedTensor<Scalar, ``time index``>)
-        (y0: Tensor)
-        (f: Tensor -> Tensor -> Tensor)
+        numEngine
+        (tInitial: FsScalar<'S, ``time index``>)
+        (tFinal: FsScalar<'S, ``time index``>)
+        (dt: FsScalar<'S, ``time index``>)
+        (y0: FsVector<'S, 'V, 's>)
+        (f: FsScalar<'S, ``time index``> -> FsVector<'S, 'V, 's> -> FsVector<'S, 'V, 's / ``time index``>)
         =
-        let steps = int ((tFinal.Value - tInitial.Value) / dt.Value)
-        rk4Core tInitial steps dt.Value y0 f
-
-    let rk4float
-        (tInitial: float<``time index``>)
-        (tFinal: float<``time index``>)
-        (steps: float<``time index``>)
-        (initialVector: float[])
-        (f: float -> float[] -> float[])
-        : float[][] =
-
-        let tInit = tInitial |> Typed.ofScalar
-        let tFinal = tFinal |> Typed.ofScalar
-        let steps = steps |> Typed.ofScalar
-        let y0 = dsharp.tensor (initialVector, dtype = Dtype.Float64)
-
-        let tensorTrajectory =
-            rk4WithStepWidth tInit tFinal steps y0 (fun t x ->
-                let arrDoubles =
-                    match x.toArray () with
-                    | :? array<float> as doubles -> doubles
-                    | :? array<single> as singles -> singles |> Array.map float
-                    | other -> failwithf "Unexpected tensor storage: %A" (other.GetType())
-
-                dsharp.tensor (f (t.toDouble ()) arrDoubles, dtype = Dtype.Float64))
-
-        let arr2d: float[,] = tensorTrajectory.toArray2D ()
-        Array.init (Array2D.length1 arr2d) (fun i -> Array.init (Array2D.length2 arr2d) (fun j -> arr2d.[i, j]))
+        let steps = Units.floatToInt (((tFinal - tInitial) / dt) |> Scalar.toFloat)
+        rk4Core numEngine tInitial steps dt y0 f
 
     // Flatten a CodedMap<Scalar> into (keys, Tensor vector)
-    let flattenState (stateMap: CodedMap<TypedTensor<Scalar, ModelSystem.state>>) =
+    let flattenState backend (stateMap: CodedMap<FsScalar<'S, ModelSystem.state>>) =
         let keys, vals = stateMap |> Map.toList |> List.unzip
 
         let vec =
-            vals
-            |> List.map (fun s -> s.Value) // Tensor scalar
-            |> dsharp.stack // stack into a 1‑D state vector
+            vals |> List.toArray |> Stats.stack1D backend.vectorBackend backend.vectorAccess
 
         keys, vec
 
-    // Wrap a ParameterisedRHS so it works on flat Tensors
-    let wrapRhs (keys: ShortCode.ShortCode list) (rhs: EstimationEngine.ParameterisedRHS) =
-        fun (t: Tensor) (y: Tensor) ->
+    /// Wrap a ParameterisedRHS so it works on a vector rather than
+    /// a map of scalars.
+    let wrapRhs numEngine (keys: ShortCode.ShortCode list) (rhs: EstimationEngine.ParameterisedRHS<'S, 'V>) =
+        let keysArr = keys |> List.toArray
 
-            if y.shape.[0] <> keys.Length then
-                failwithf "wrapRhs: state length %d does not match keys length %d" y.shape.[0] keys.Length
+        fun (t: FsScalar<'S, ``time index``>) (y: FsVector<'S, 'V, ModelSystem.state>) ->
+            if Vector.length y <> keysArr.Length then
+                failwithf "wrapRhs: state length %d does not match keys length %d" (Vector.length y) keysArr.Length
 
-            let tScalar = asScalar<``time index``> t
+            let resultMap = rhs t y
 
-            let yVector =
-                match tryAsVector<ModelSystem.state> y with
-                | Some v -> v
-                | None -> failwithf "wrapRhs: expected vector state input, got shape %A" y.shape
-
-            let resultMap: CodedMap<TypedTensor<Scalar, ModelSystem.state / ``time index``>> =
-                rhs tScalar yVector
-
-            // Flatten result back to Tensor
-            keys |> List.map (fun k -> resultMap.[k].Value) |> dsharp.stack
+            keysArr
+            |> Array.map (fun k -> resultMap.[k])
+            |> Stats.stack1D numEngine.vectorBackend numEngine.vectorAccess
 
     /// Unflatten trajectory Tensor back into ``CodedMap<Vector,state>``.
     /// traj has shape [timeSteps; stateCount].
-    let unflattenTrajectory (keys: ShortCode.ShortCode list) (traj: Tensor) =
-        let comps = traj.unstack (1) // one column per state key
+    let unflattenTrajectory numEngine (keys: ShortCode.ShortCode list) (traj: FsMatrix<'S, 'M, 's>) =
+        let comps = traj |> Matrix.transpose |> Stats.unstack2D numEngine
+        (keys, comps) ||> Seq.map2 (fun k comp -> k, comp) |> Map.ofSeq
 
-        (keys, comps)
-        ||> Seq.map2 (fun k comp ->
-            match tryAsVector<ModelSystem.state> comp with
-            | Some v -> k, v
-            | None -> failwithf "Expected vector trajectory component for '%s', got shape %A" k.Value comp.shape)
-        |> Map.ofSeq
-
-    let rk4: EstimationEngine.Integration.IntegrationRoutine =
-        fun tInitial tEnd tStep t0 rhs ->
-            let keys, y0 = flattenState t0
-            let fWrapped = wrapRhs keys rhs
-            let traj = rk4WithStepWidth tInitial tEnd tStep y0 fWrapped
-            unflattenTrajectory keys traj
+    let rk4: EstimationEngine.Integration.IntegrationRoutine<'S, 'V, 'M> =
+        fun numEngine tInitial tEnd tStep t0 rhs ->
+            let keys, y0 = flattenState numEngine t0
+            let fWrapped = wrapRhs numEngine keys rhs
+            let traj = rk4WithStepWidth numEngine tInitial tEnd tStep y0 fWrapped
+            unflattenTrajectory numEngine keys traj

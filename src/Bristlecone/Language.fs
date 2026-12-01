@@ -125,6 +125,7 @@ module Language =
             | Divide of ModelExpressionUntyped * ModelExpressionUntyped
             | Mod of ModelExpressionUntyped * ModelExpressionUntyped
             | Power of ModelExpressionUntyped * ModelExpressionUntyped
+            | Sqrt of ModelExpressionUntyped
             | Logarithm of ModelExpressionUntyped
             | Exponential of ModelExpressionUntyped
             | Conditional of
@@ -185,6 +186,8 @@ module Language =
 
         static member Pow(ME a: ModelExpression<'u>, ME p: ModelExpression<1>) : ModelExpression<'u> =
             ME(Untyped.Power(a, p))
+
+        static member Sqrt(ME a: ModelExpression<'u>) : ModelExpression<'u^(1/2)> = ME(Untyped.Sqrt a)
 
         static member Log(ME a: ModelExpression<1>) : ModelExpression<1> = ME(Untyped.Logarithm a)
 
@@ -260,6 +263,10 @@ module Language =
         let (ME e) = expExpr
         ME(Untyped.Power(b, e))
 
+    let Sqrt<[<Measure>] 'u> (baseExpr: ModelExpression<'u>) : ModelExpression<'u^(1/2)> =
+        let (ME b) = baseExpr
+        ME(Untyped.Sqrt b)
+
     /// The natural logarithm of an expression.
     let Logarithm (expr: ModelExpression<1>) : ModelExpression<1> =
         let (ME e) = expr
@@ -290,6 +297,7 @@ module Language =
             | ME(Subtract(l, r)) -> sprintf "S[%s;%s]" (exprCode (ME l)) (exprCode (ME r))
             | ME(Divide(l, r)) -> sprintf "D[%s;%s]" (exprCode (ME l)) (exprCode (ME r))
             | ME(Power(l, r)) -> sprintf "Pow[%s;%s]" (exprCode (ME l)) (exprCode (ME r))
+            | ME(Sqrt x) -> sprintf "Sqrt[%s]" (exprCode (ME x))
             | ME(Conditional(c, t, f)) -> sprintf "If[%s;%s;%s]" (exprCode (ME c)) (exprCode (ME t)) (exprCode (ME f))
             | ME(Label(n, m)) -> sprintf "L[%s;%s]" n (exprCode (ME m))
             | ME Invalid -> "Invalid"
@@ -315,13 +323,12 @@ module Language =
     /// changing state as Tensors.
     module ExpressionCompiler =
 
-        open DiffSharp
         open Microsoft.FSharp.Quotations
         open Microsoft.FSharp.Linq.RuntimeHelpers
-        open Bristlecone.Tensors
         open Untyped
+        open Bristlecone.Numerics
+        open Bristlecone.Numerics.Typed
 
-        // ---- Index Builders ----
         let private buildIndex toKey =
             Seq.mapi (fun i k -> toKey k, i) >> Map.ofSeq
 
@@ -337,43 +344,6 @@ module Language =
             |> Seq.mapi (fun i name -> name, i)
             |> Map.ofSeq
 
-        type Bool<'r> = Bool of 'r
-
-        // ---- Generic AST traversal ----
-        type Ops<'r> =
-            { constVal: float -> Expr<'r>
-              constValLift: Expr<'r> -> float -> Expr<'r>
-              parameter: string -> Expr<'r>
-              environment: string -> Expr<'r>
-              state: string -> Expr<'r>
-              timeVal: Expr<'r>
-              thisVal: Expr<'r>
-              add: Expr<'r> list -> Expr<'r>
-              sub: Expr<'r> * Expr<'r> -> Expr<'r>
-              mul: Expr<'r> list -> Expr<'r>
-              div: Expr<'r> * Expr<'r> -> Expr<'r>
-              pow: Expr<'r> * Expr<'r> -> Expr<'r>
-              log: Expr<'r> -> Expr<'r>
-              exp: Expr<'r> -> Expr<'r>
-              modulo: Expr<'r> * Expr<'r> -> Expr<'r>
-              cond: Expr<Bool<'r>> * Expr<'r> * Expr<'r> -> Expr<'r>
-              label: string * Expr<'r> -> Expr<'r>
-              stateAt: int<Time.``time index``> * string -> Expr<'r>
-              invalid: unit -> Expr<'r>
-              // Boolean ops
-              greaterThan: Expr<'r> * Expr<'r> -> Expr<Bool<'r>>
-              lessThan: Expr<'r> * Expr<'r> -> Expr<Bool<'r>>
-              equalTo: Expr<'r> * Expr<'r> -> Expr<Bool<'r>>
-              isFinite: Expr<'r> -> Expr<Bool<'r>>
-              // Functions
-              inverse:
-                  Expr<'r -> 'r> *
-                  Expr<'r> * // target
-                  Expr<'r> * // lo
-                  Expr<'r> * // hi
-                  float *
-                  int // tolerance * maxiter
-                      -> Expr<'r> }
 
         module Caching =
 
@@ -426,56 +396,161 @@ module Language =
                 else
                     rhs ()
 
-        let rec buildBool<'r>
-            (buildQuotation: (ModelExpression<'u> -> Expr<'r>))
-            (ops: Ops<'r>)
+        /// A marker to know if a bitmask, which
+        /// represents a boolean value as 0 or 1.
+        type Bitmask<'S> = Bitmask of 'S
+
+        let rec buildBool<'S, 'C>
+            (buildQuotation: (ModelExpression<'u> -> Expr<'C>))
+            (backend: NumericBackend<'S, 'C>)
             (symbols: Map<string, Var>)
             (BE bexpr: BoolExpression)
-            : Expr<Bool<'r>> =
+            : Expr<Bitmask<'C>> =
             match bexpr with
-            | GreaterThan(l, r) -> ops.greaterThan (buildQuotation (ME l), buildQuotation (ME r))
-            | LessThan(l, r) -> ops.lessThan (buildQuotation (ME l), buildQuotation (ME r))
-            | EqualTo(l, r) -> ops.equalTo (buildQuotation (ME l), buildQuotation (ME r))
-            | IsFinite ex -> ops.isFinite (buildQuotation (ME ex))
+            | GreaterThan(l, r) ->
+                let l, r = buildQuotation (ME l), buildQuotation (ME r)
+                <@ backend.gt %l %r |> Bitmask @>
+            | LessThan(l, r) ->
+                let l, r = buildQuotation (ME l), buildQuotation (ME r)
+                <@ backend.lt %l %r |> Bitmask @>
+            | EqualTo(l, r) ->
+                let l, r = buildQuotation (ME l), buildQuotation (ME r)
+                <@ backend.eq %l %r |> Bitmask @>
+            | IsFinite ex ->
+                let ex = buildQuotation (ME ex)
+                <@ backend.isInf %ex |> Bitmask @> // TODO Also is nan
+            // ops.isFinite (buildQuotation (ME ex))
             | _ -> failwith "Unexpected boolean form"
 
-        let rec private buildQuotationCore<'r, [<Measure>] 'u>
+        /// Different branching techniques for AD-based computation.
+        module internal Branching =
+
+            /// Blends the true and false cases for AD-safe operation, but eagerly
+            /// evaluates both sides. If a NaN is present, it will contaminate the
+            /// whole operation despite being in the unused case.
+            let blendConditional (backend: NumericBackend<'S, 'C>) (c: Expr<Bitmask<'C>>) t f =
+                <@
+                    let (Bitmask mask) = %c
+                    let batchLength = backend.length (%t)
+                    let oneVec = backend.promote backend.atomic.constants.one batchLength
+                    let invMask = backend.sub oneVec mask
+                    backend.add (backend.mul mask %t) (backend.mul invMask %f)
+                @>
+
+            /// For situations where we don't need gradients, use F# control flow.
+            /// Only works for simple scalar cases.
+            let simple (backend: NumericBackend<'S, 'S>) (c: Expr<Bitmask<'S>>) t f =
+                <@
+                    let (Bitmask mask) = %c
+                    if mask = backend.atomic.constants.one then %t else %f
+                @>
+
+
+        /// Plugs in context-dependent values into
+        /// the model compilation. Allows parameter values
+        /// to be vectorised.
+        type OpsContext<'S, [<Measure>] 'u> =
+            { GetParameter: string -> Expr<'S>
+              // ParameterVar : Var
+              ParameterIndex: Map<string, int>
+              GetState: string -> int<Time.``time index``> -> Expr<'S>
+              Environment: string -> Expr<'S>
+              TimeVal: Expr<'S>
+              ThisVal: Expr<'S> }
+
+        let private listSum backend (xs: Expr<'S> list) : Expr<'S> =
+            match xs with
+            | [] -> failwith "Cannot add an empty list"
+            | x :: rest -> rest |> List.fold (fun acc e -> <@ backend.add %acc %e @>) x
+
+        let private listProduct backend (xs: Expr<'S> list) : Expr<'S> =
+            match xs with
+            | [] -> failwith "Cannot multiply an empty list"
+            | x :: rest -> rest |> List.fold (fun acc e -> <@ backend.mul %acc %e @>) x
+
+        let inverseFn
+            (backend: NumericBackend<'S, 'C>)
+            (fLambda: Expr<'C -> 'C>)
+            (targetExpr: Expr<'C>)
+            (loExpr: Expr<'C>)
+            (hiExpr: Expr<'C>)
+            (tolExpr: 'C)
+            (maxIter: int)
+            : Expr<'C> =
+            <@ Statistics.RootFinding.bisect backend %fLambda %targetExpr %loExpr %hiExpr tolExpr maxIter @>
+
+        /// Reflection occurs if a backend function is used directly in the
+        /// quotation bulder below. This is an applier to avoid reflection,
+        /// if the fn is defined outside of the
+        let apply2 (fnExpr: Expr<'a -> 'b -> 'c>) (a: Expr<'a>) (b: Expr<'b>) : Expr<'c> =
+            Expr.Application(Expr.Application(fnExpr, a), b) |> Expr.Cast<'c>
+
+        /// Compiles a model expression into a quoted function, which
+        /// runs on the dimensions of the container type 'C. For example,
+        /// if 'C is a vector, the function runs vectorised within the selected
+        /// backend.
+        let rec private buildQuotationCore<[<Measure>] 'u, 'S, 'C>
             (shouldCache: ModelExpression<'u> -> bool)
-            (cache: Caching.QuotationCache<'r, 'u>)
-            (ops: Ops<'r>)
+            (cache: Caching.QuotationCache<'C, 'u>)
+            (backend: NumericBackend<'S, 'C>)
+            inverseFn
+            requiresGradients
+            (context: OpsContext<'S, 'u>)
             (symbols: Map<string, Var>)
+            batchLength
             (expr: ModelExpression<'u>)
-            =
-            let build = buildQuotationCore shouldCache cache ops symbols
+            : Expr<'C> =
+            let build: ModelExpression<'u> -> Expr<'C> =
+                buildQuotationCore shouldCache cache backend inverseFn requiresGradients context symbols batchLength
+
             let withCache expr mk = Caching.apply cache shouldCache expr mk
 
+            let promoteExpr = <@ backend.promote @>
+            let batchExpr = <@ batchLength @>
+            let promote (scalarExpr: Expr<'S>) : Expr<'C> = apply2 promoteExpr scalarExpr batchExpr
+
             match expr with
-            | ME(Constant n) -> ops.constVal n
-            | ME(Parameter n) -> ops.parameter n
-            | ME(Environment n) -> ops.environment n
-            | ME(State nm) -> ops.state nm
-            | ME Time -> ops.timeVal
-            | ME This -> ops.thisVal
-            | ME Invalid -> ops.invalid ()
+            | ME(Constant n) ->
+                let staticVal: 'S = backend.atomic.fromFloatS n
+                <@ staticVal @> |> promote
 
-            | ME(Add xs) -> withCache expr (fun () -> xs |> List.map (fun x -> build (ME x)) |> ops.add)
+            | ME(Environment n) -> context.Environment n |> promote
+            | ME(State nm) -> context.GetState nm 0<Time.``time index``> |> promote
+            | ME Time -> context.TimeVal |> promote
+            | ME This -> context.ThisVal |> promote
+            | ME Invalid -> <@ backend.atomic.constants.invalid @> |> promote
 
-            | ME(Multiply xs) -> withCache expr (fun () -> xs |> List.map (fun x -> build (ME x)) |> ops.mul)
+            | ME(Parameter name) ->
+                let scalarParamExpr = context.GetParameter name
+                <@ %scalarParamExpr @> |> promote
 
-            | ME(Subtract(l, r)) -> withCache expr (fun () -> ops.sub (build (ME l), build (ME r)))
+            | ME(Add xs) -> withCache expr (fun () -> xs |> List.map (fun x -> build (ME x)) |> listSum backend)
 
-            | ME(Divide(l, r)) -> withCache expr (fun () -> ops.div (build (ME l), build (ME r)))
+            | ME(Multiply xs) ->
+                withCache expr (fun () -> xs |> List.map (fun x -> build (ME x)) |> listProduct backend)
 
-            | ME(Power(l, r)) -> withCache expr (fun () -> ops.pow (build (ME l), build (ME r)))
+            | ME(Subtract(l, r)) ->
+                withCache expr (fun () -> (build (ME l), build (ME r)) |> fun (l, r) -> <@ backend.sub %l %r @>)
 
-            | ME(Logarithm e) -> withCache expr (fun () -> ops.log (build (ME e)))
+            | ME(Divide(l, r)) ->
+                withCache expr (fun () -> (build (ME l), build (ME r)) |> fun (l, r) -> <@ backend.div %l %r @>)
 
-            | ME(Exponential e) -> withCache expr (fun () -> ops.exp (build (ME e)))
+            | ME(Sqrt x) -> withCache expr (fun () -> (build (ME x)) |> fun e -> <@ backend.sqrt %e @>)
 
-            | ME(Mod(l, r)) -> withCache expr (fun () -> ops.modulo (build (ME l), build (ME r)))
+            | ME(Power(l, r)) ->
+                withCache expr (fun () -> (build (ME l), build (ME r)) |> fun (l, r) -> <@ backend.pow %l %r @>)
 
-            | ME(Label(n, m)) -> ops.label (n, build (ME m))
-            | ME(StateAt(off, n)) -> ops.stateAt (off, n)
+            | ME(Logarithm e) -> withCache expr (fun () -> (build (ME e)) |> fun e -> <@ backend.log %e @>)
+
+            | ME(Exponential e) -> withCache expr (fun () -> (build (ME e)) |> fun e -> <@ backend.exp %e @>)
+
+            | ME(Mod(l, r)) ->
+                withCache expr (fun () ->
+                    (build (ME l), build (ME r))
+                    |> fun (l, r) -> <@ backend.sub %l (backend.mul %r (backend.floor (backend.div %l %r))) @>)
+
+            | ME(Label(n, m)) -> (n, build (ME m)) |> fun (_, m) -> m
+            | ME(StateAt(off, n)) -> context.GetState n off |> promote
 
             | ME(Symbol s) ->
                 let v =
@@ -483,51 +558,83 @@ module Language =
                     | Some v -> v
                     | None -> failwithf "Unbound symbol: %s" s
 
-                Expr.Var v |> Expr.Cast<'r>
+                Expr.Var v |> Expr.Cast
 
             | ME(Conditional(c, t, f)) ->
                 withCache expr (fun () ->
-                    let c' = buildBool build ops symbols (BE c)
+                    let c' = buildBool build backend symbols (BE c)
                     let t' = build (ME t)
                     let f' = build (ME f)
-                    ops.cond (c', t', f'))
+                    Branching.blendConditional backend c' t' f'
+                // if requiresGradients then Branching.blendConditional backend c' t' f'
+                // else Branching.simple backend c' t' f'
+                // TODO Simple case can't work on vectorised code.
+                )
 
             | ME(Inverse(fn, targetSymbol, targetVal, lo, hi)) ->
                 withCache expr (fun () ->
-                    let xVar = Var(targetSymbol, typeof<'r>)
+                    let xVar = Var(targetSymbol, typeof<'C>)
                     let symbolsForFn = Map.empty.Add(targetSymbol, xVar)
 
                     // Build x and one = x/x for AD lifting
-                    let xExpr: Expr<'r> = Expr.Var xVar |> Expr.Cast<'r>
-                    let oneVar = Var("one", typeof<'r>)
-                    let oneExpr: Expr<'r> = ops.div (xExpr, xExpr)
-
-                    let opsScoped: Ops<'r> =
-                        { ops with
-                            constVal = ops.constValLift (Expr.Var oneVar |> Expr.Cast<'r>) }
+                    let xExpr: Expr<'C> = Expr.Var xVar |> Expr.Cast<'C>
+                    let oneVar = Var("one", typeof<'C>)
+                    let oneExpr: Expr<'C> = <@ backend.div %xExpr %xExpr @>
 
                     let innerCache, innerBindings = Caching.makeBindingCache ()
-                    let fBody = buildQuotationCore shouldCache innerCache opsScoped symbolsForFn (ME fn)
 
-                    let innerPairs: (Var * Expr<'r>) list = innerBindings |> Seq.toList
+                    let fBody =
+                        if requiresGradients then
+                            // Make a custom AD lifter to multiply constants by
+                            // a one value that is tagged into the AD tape.
+                            let adLift (ex: Expr<'C>) : Expr<'C> =
+                                <@
+                                    let one = backend.div %xExpr %xExpr
+                                    backend.mul %ex one
+                                @>
 
-                    let fBodyWithLets: Expr<'r> =
+                            buildQuotationCore
+                                shouldCache
+                                innerCache
+                                backend
+                                inverseFn
+                                requiresGradients
+                                context
+                                symbolsForFn
+                                batchLength
+                                (ME fn)
+                            |> adLift
+                        else
+                            buildQuotationCore
+                                shouldCache
+                                innerCache
+                                backend
+                                inverseFn
+                                requiresGradients
+                                context
+                                symbolsForFn
+                                batchLength
+                                (ME fn)
+
+                    let innerPairs: (Var * Expr<'C>) list = innerBindings |> Seq.toList
+
+                    let fBodyWithLets: Expr<'C> =
                         List.foldBack
-                            (fun (v, rhs) (acc: Expr<'r>) -> Expr.Cast<'r>(Expr.Let(v, rhs, acc)))
+                            (fun (v, rhs) (acc: Expr<'C>) -> Expr.Cast<'C>(Expr.Let(v, rhs, acc)))
                             innerPairs
                             fBody
 
-                    let fBodyWithOne: Expr<'r> =
-                        Expr.Let(oneVar, oneExpr, fBodyWithLets) |> Expr.Cast<'r>
+                    let fBodyWithOne: Expr<'C> =
+                        Expr.Let(oneVar, oneExpr, fBodyWithLets) |> Expr.Cast<'C>
 
-                    let fLambda = Expr.Lambda(xVar, fBodyWithOne) |> Expr.Cast<'r -> 'r>
+                    let fLambda = Expr.Lambda(xVar, fBodyWithOne) |> Expr.Cast<'C -> 'C>
 
                     let targetExpr = build (ME targetVal)
                     let loExpr = build (ME lo)
                     let hiExpr = build (ME hi)
-
-                    let tol, maxIter = 1e-6, 50
-                    ops.inverse (fLambda, targetExpr, loExpr, hiExpr, tol, maxIter))
+                    let tol = backend.promote backend.atomic.constants.relTol batchLength
+                    let maxIter = 50
+                    inverseFn backend fLambda targetExpr loExpr hiExpr tol maxIter)
 
             | ME(GreaterThan _)
             | ME(LessThan _)
@@ -535,20 +642,26 @@ module Language =
             | ME(EqualTo _) -> failwith "Numeric builder received a boolean node"
 
 
-        let internal buildQuotation'<'r, [<Measure>] 'u>
+        let internal buildQuotation'
             (policy: ModelExpression<'u> -> bool)
-            (ops: Ops<'r>)
+            (backend: NumericBackend<'S, 'C>)
+            ctx
+            inverseFn
             (symbols: Map<string, Var>)
             (expr: ModelExpression<'u>)
-            : Expr<'r> =
-            let (bindingCache: Caching.QuotationCache<'r, 'u>), bindings =
+            : Expr<'C> =
+            let (bindingCache: Caching.QuotationCache<'C, 'u>), bindings =
                 Caching.makeBindingCache ()
 
-            let body: Expr<'r> = buildQuotationCore policy bindingCache ops symbols expr
+            let batchLength = 1
+            let reqGrad = false
 
-            let full: Expr<'r> =
+            let body: Expr<'C> =
+                buildQuotationCore policy bindingCache backend inverseFn reqGrad ctx symbols batchLength expr
+
+            let full: Expr<'C> =
                 List.foldBack
-                    (fun (v, rhs) (acc: Expr<'r>) -> Expr.Let(v, rhs, acc) |> Expr.Cast<'r>)
+                    (fun (v, rhs) (acc: Expr<'C>) -> Expr.Let(v, rhs, acc) |> Expr.Cast<'C>)
                     (bindings |> Seq.toList)
                     body
 
@@ -556,464 +669,329 @@ module Language =
 
         /// Builds a quotation from a model expression tree simply,
         /// with no internal caching or let bindings.
-        let buildQuotation ops symbols expr =
-            buildQuotation' Caching.Policies.noCaching ops symbols expr
+        let buildQuotation containerBackend ctx inverseFn symbols expr =
+            buildQuotation' Caching.Policies.noCaching containerBackend ctx inverseFn symbols expr
 
         /// Builds a quotation from a model expression tree,
         /// using an internal cache to avoid rebuilding 'heavy'
         /// nodes that have already been built. 'Heavy' nodes
         /// are introduced as let bindings to minimise repetition
         /// of work in computation.
-        let buildQuotationCached<'r, [<Measure>] 'u>
-            (ops: Ops<'r>)
+        let buildQuotationCached
+            (backend: NumericBackend<'S, 'C>)
+            ctx
+            inverseFn
             (symbols: Map<string, Var>)
-            (expr: ModelExpression<'u>)
-            : Expr<'r> =
+            (expr: ModelExpression<1>)
+            : Expr<'C> =
             let bindingCache, bindings = Caching.makeBindingCache ()
 
-            let body: Expr<'r> =
-                buildQuotationCore Caching.Policies.cacheHeavy bindingCache ops symbols expr
+            let reqGrad = false
+            let batchLen = 1
 
-            let full: Expr<'r> =
+            let body: Expr<'C> =
+                buildQuotationCore
+                    Caching.Policies.cacheHeavy
+                    bindingCache
+                    backend
+                    inverseFn
+                    reqGrad
+                    ctx
+                    symbols
+                    batchLen
+                    expr
+
+            let full: Expr<'C> =
                 List.foldBack
-                    (fun (v, rhs) (acc: Expr<'r>) -> Expr.Let(v, rhs, acc) |> Expr.Cast<'r>)
+                    (fun (v, rhs) (acc: Expr<'C>) -> Expr.Let(v, rhs, acc) |> Expr.Cast<'C>)
                     (bindings |> Seq.toList)
                     body
 
             full
 
-        let private mkTensor (v: float) = dsharp.tensor (v, dtype = Float64)
+        let getEnvironment eVar name : Expr<'S> =
+            let key =
+                match name |> ShortCode.create with
+                | Some k -> k
+                | None -> failwithf "'%s' is not a valid environment key name" name
 
-        let invalidPenalty = mkTensor 1e8
-        let internal one = mkTensor 1.0
+            let eExpr =
+                Expr.Var eVar |> Expr.Cast<CodedMap<FsScalar<'S, ModelSystem.``environment``>>>
 
-        let convertMask (mask: Tensor) = dsharp.cast (mask, Dtype.Float64)
+            <@ Scalar.toRaw (Map.find key %eExpr) @>
 
-        /// Blends the true and false cases for AD-safe operation, but eagerly
-        /// evaluates both sides. If a NaN is present, it will contaminate the
-        /// whole operation despite being in the unused case.
-        let private blendConditional c t f =
-            <@
-                match %c with
-                | Bool mask ->
-                    let m = convertMask mask
-                    dsharp.add (dsharp.mul (%t, m), dsharp.mul (%f, dsharp.sub (one, m)))
-            @>
-
-        let private tensorSum (xs: Expr<Tensor> list) : Expr<Tensor> =
-            match xs with
-            | [] -> failwith "Cannot add an empty list"
-            | x :: rest -> rest |> List.fold (fun acc e -> <@ dsharp.add (%acc, %e) @>) x
-
-        let private tensorProduct (xs: Expr<Tensor> list) : Expr<Tensor> =
-            match xs with
-            | [] -> failwith "Cannot multiply an empty list"
-            | x :: rest -> rest |> List.fold (fun acc e -> <@ dsharp.mul (%acc, %e) @>) x
-
-
-        let private penalty = allocateTensor 1e6
-
-
-
-        let inverse fLambda (targetExpr: Expr<Tensor>) loExpr hiExpr tol maxIter =
-            let tol = allocateTensor tol
-
-            <@
-                if (%targetExpr).isnan().toBool () then
-                    penalty
-                else
-                    let interval =
-                        Statistics.RootFinding.Tensor.Interval.identify
-                            250
-                            penalty
-                            (%%fLambda: Tensor -> Tensor)
-                            %targetExpr
-                            %loExpr
-                            %hiExpr
-
-                    let x =
-                        Statistics.RootFinding.Tensor.refinedGrid
-                            (%%fLambda: Tensor -> Tensor)
-                            %targetExpr
-                            interval.Grid
-                            interval.Values
-                            interval.Low
-                            interval.High
-
-                    let mask = interval.InRange
-                    let invMask = one - mask
-                    mask * x + invMask * interval.Penalty
-            @>
-
-        let getEnvironment eVar name =
-            <@
-                let map =
-                    (%%Expr.Var eVar: CodedMap<TypedTensor<Scalar, ModelSystem.``environment``>>)
-
-                map
-                |> Map.tryFindBy (fun k -> k.Value = name)
-                |> fun o ->
-                    match o with
-                    | Some o -> o.Value
-                    | None -> failwithf "State / environment %s was not available. Available: %A" name map.Keys
-            @>
-
-
-        // let pVar      = Var("parameters", typeof<TypedTensor<Vector,``parameter``>>)
-        // let statesVar = Var("states", typeof<CodedMap<TypedTensor<Scalar,ModelSystem.state>>[]>)
-        // let tIdxVar   = Var("timeIndex", typeof<int>)
-        // let pIndex    = paramIndex parameters
-        let private tensorOps<[<Measure>] 'timeUnit>
-            (pIndex: Map<string, int>)
-            (eIndex: Map<string, int>)
-            (pVar: Var)
-            (eVar: Var)
-            (tVar: Var)
-            (xVar: Var)
-            =
-            { constVal =
-                fun n ->
-                    let tensor = mkTensor n
-                    <@ tensor @>
-              constValLift =
-                fun one n ->
-                    let tensor = mkTensor n
-                    <@ %one * tensor @>
-              parameter =
-                fun name ->
-                    let pIdx =
-                        match Map.tryFind name pIndex with
-                        | Some i -> i
-                        | None ->
-                            let available = pIndex |> Map.toList |> List.map fst |> String.concat ", "
-
-                            invalidOp
-                                $"Parameter '{name}' was referenced in the model but not provided as an estimatable parameter. Available parameters: {available}"
-
-                    <@ (%%Expr.Var pVar: TypedTensor<Vector, ``parameter``>).Value.[pIdx] @>
-              environment = fun name -> getEnvironment eVar name
-              state = fun name -> getEnvironment eVar name // Currently, state and environment are intermingled
-              timeVal = <@ (%%Expr.Var tVar: TypedTensor<Scalar, 'timeUnit>).Value @>
-              thisVal = <@ (%%Expr.Var xVar: TypedTensor<Scalar, ModelSystem.state>).Value @>
-              add = tensorSum
-              sub = fun (l, r) -> <@ dsharp.sub (%l, %r) @>
-              mul = tensorProduct
-              div = fun (l, r) -> <@ dsharp.div (%l, %r) @>
-              pow = fun (l, r) -> <@ dsharp.pow (%l, %r) @>
-              log = fun e -> <@ dsharp.log %e @>
-              exp = fun e -> <@ dsharp.exp %e @>
-              modulo = fun (l, r) -> <@ %l - %r * dsharp.floor (%l / %r) @>
-              cond = fun (c, t, f) -> blendConditional c t f
-              label = fun (_, m) -> m
-              stateAt = fun _ -> failwith "State lookup not supported in equations"
-              invalid = fun () -> <@ invalidPenalty @>
-              greaterThan = fun (l, r) -> <@ dsharp.gt (%l, %r) |> Bool @>
-              lessThan = fun (l, r) -> <@ dsharp.lt (%l, %r) |> Bool @>
-              equalTo = fun (l, r) -> <@ dsharp.eq (%l, %r) |> Bool @>
-              isFinite =
-                fun ex ->
-                    <@
-                        let nanMask = dsharp.isnan %ex
-                        let infMask = dsharp.isinf %ex
-                        let badMask = Tensors.Unsafe.logicalOr nanMask infMask
-                        let finiteMask = Tensors.Unsafe.logicalNot badMask
-                        Bool finiteMask
-                    @>
-              inverse =
-                fun (fLambda, targetExpr, loExpr, hiExpr, tol, maxIter) ->
-                    inverse fLambda targetExpr loExpr hiExpr tol maxIter }
-
-        // Initialisers are time-invariant (t = initial), but can access the current exogeneous
-        // environment and observed states at the initial time.
-        let private tensorOpsForInitialiser (pIndex: Map<string, int>) (pVar: Var) (eVar: Var) (bVar: Var) =
-            let tFake = Var("time", typeof<TypedTensor<Scalar, 1>>)
-            let xFake = Var("state", typeof<TypedTensor<Scalar, 1>>)
-
-            { tensorOps pIndex Map.empty pVar eVar tFake xFake with
-                timeVal = <@ mkTensor nan @> // not used in initialisers
-                stateAt = fun _ -> failwith "'State at' not supported in initialisers. Use 'State' for baseline."
-                state =
-                    fun name ->
-                        <@
-                            (%%Expr.Var bVar: CodedMap<TypedTensor<Scalar, ModelSystem.``state``>>)
-                            |> Map.tryFindBy (fun k -> k.Value = name)
-                            |> fun o ->
-                                match o with
-                                | Some o -> o.Value
-                                | None -> failwithf "Baseline state not available for: %s" name
-                        @> }
-
-        let private tensorOpsForMeasure
-            (pIndex: Map<string, int>)
-            (pVar: Var)
-            (statesVar: Var)
-            (thisVar: Var)
-            (tIdxVar: Var)
-            =
-            { constVal =
-                fun n ->
-                    let tensor = mkTensor n
-                    <@ tensor @>
-              constValLift =
-                fun one n ->
-                    let tensor = mkTensor n
-                    <@ dsharp.mul (%one, tensor) @>
-              parameter = fun name -> <@ (%%Expr.Var pVar: TypedTensor<Vector, ``parameter``>).Value.[pIndex.[name]] @>
-              environment = fun _ -> failwith "Environment not supported in measures"
-              timeVal = <@ mkTensor (float (%%Expr.Var tIdxVar: int)) @>
-              thisVal = <@ (%%Expr.Var thisVar: TypedTensor<Scalar, ModelSystem.state>).Value @>
-              add = tensorSum
-              sub = fun (l, r) -> <@ dsharp.sub (%l, %r) @>
-              mul = tensorProduct
-              div = fun (l, r) -> <@ dsharp.div (%l, %r) @>
-              pow = fun (l, r) -> <@ dsharp.pow (%l, %r) @>
-              log = fun e -> <@ dsharp.log %e @>
-              exp = fun e -> <@ dsharp.exp %e @>
-              modulo = fun (l, r) -> <@ %l - %r * dsharp.floor (dsharp.div (%l, %r)) @>
-              cond = fun (c, t, f) -> blendConditional c t f
-              label = fun (_, m) -> m
-              invalid = fun () -> <@ invalidPenalty @>
-              state =
-                fun name ->
-                    <@
-                        let states = %%Expr.Var statesVar: CodedMap<TypedTensor<Vector, ModelSystem.state>>
-                        let vec = states |> Map.tryFindBy (fun n -> n.Value = name) |> Option.get
-
-                        (Typed.itemAt ((%%Expr.Var tIdxVar: int) + Units.removeUnitFromInt 0) vec).Value
-                    @>
-              stateAt =
-                fun (offset, name) ->
-                    <@
-                        let states = %%Expr.Var statesVar: CodedMap<TypedTensor<Vector, ModelSystem.state>>
-                        let vec = states |> Map.tryFindBy (fun n -> n.Value = name) |> Option.get
-
-                        (Typed.itemAt ((%%Expr.Var tIdxVar: int) + Units.removeUnitFromInt offset) vec).Value
-                    @>
-              greaterThan = fun (l, r) -> <@ dsharp.gt (%l, %r) |> Bool @>
-              lessThan = fun (l, r) -> <@ dsharp.lt (%l, %r) |> Bool @>
-              equalTo = fun (l, r) -> <@ dsharp.eq (%l, %r) |> Bool @>
-              isFinite =
-                fun ex ->
-                    <@
-                        let nanMask = dsharp.isnan %ex
-                        let infMask = dsharp.isinf %ex
-                        let badMask = Tensors.Unsafe.logicalOr nanMask infMask
-                        let finiteMask = Tensors.Unsafe.logicalNot badMask
-                        Bool finiteMask
-                    @>
-              inverse =
-                fun (fLambda, targetExpr, loExpr, hiExpr, tol, maxIter) ->
-                    inverse fLambda targetExpr loExpr hiExpr tol maxIter }
-
-        // ---- Float ops ----
-        let private floatOps (pVar: Var) (eVar: Var) (tVar: Var) (xVar: Var) =
-            { constVal = fun n -> <@ n @>
-              constValLift = fun _ n -> <@ n @>
-              parameter =
-                fun name ->
-                    <@
-                        match
-                            (%%Expr.Var pVar: Parameter.Pool.ParameterPool)
-                            |> Parameter.Pool.tryGetRealValue name
-                        with
-                        | Some est -> float est // strip measure for numeric ops
-                        | None -> failwithf "The parameter '%s' is missing" name
-                    @>
-              environment =
-                fun name ->
-                    <@
-                        match (%%Expr.Var eVar: CodedMap<float>) |> Map.tryFindBy (fun n -> n.Value = name) with
-                        | Some v -> v
-                        | None -> failwithf "The environment value '%s' is missing" name
-                    @>
-              state = // Currently, state and environment are in the same map.
-                fun name ->
-                    <@
-                        match (%%Expr.Var eVar: CodedMap<float>) |> Map.tryFindBy (fun n -> n.Value = name) with
-                        | Some v -> v
-                        | None -> failwithf "The environment value '%s' is missing" name
-                    @>
-              timeVal = <@ (%%Expr.Var tVar: float<Time.``time index``>) |> Units.removeUnitFromFloat @>
-              thisVal = <@ %%Expr.Var xVar: float @>
-              add = List.reduce (fun l r -> <@ %l + %r @>)
-              sub = fun (l, r) -> <@ %l - %r @>
-              mul = List.reduce (fun l r -> <@ %l * %r @>)
-              div = fun (l, r) -> <@ %l / %r @>
-              pow = fun (l, r) -> <@ %l ** %r @>
-              log = fun e -> <@ log %e @>
-              exp = fun e -> <@ exp %e @>
-              modulo = fun (l, r) -> <@ %l % %r @>
-              label = fun (_, m) -> m
-              stateAt = fun _ -> failwith "State lookup not supported in equations"
-              invalid = fun () -> <@ nan @>
-              cond = fun (c, t, f) -> <@ if %c = Bool 1 then %t else %f @>
-              greaterThan = fun (l, r) -> <@ if %l > %r then Bool 1. else Bool 0. @>
-              lessThan = fun (l, r) -> <@ if %l < %r then Bool 1. else Bool 0. @>
-              equalTo = fun (l, r) -> <@ if %l = %r then Bool 1. else Bool 0. @>
-              isFinite =
-                fun x ->
-                    <@
-                        let v = %x
-                        let b = not (System.Double.IsNaN v || System.Double.IsInfinity v)
-                        Bool(if b then 1.0 else 0.0)
-                    @>
-              inverse =
-                fun (fLambda, targetExpr, loExpr, hiExpr, tol, maxIter) ->
-                    <@
-                        Statistics.RootFinding.bisect
-                            1
-                            maxIter
-                            (fun x -> (%%fLambda) x - %targetExpr)
-                            %loExpr
-                            %hiExpr
-                            tol
-                    @> }
-
-        // ---- Lambda helper ----
-        let private toLambda4 v1 v2 v3 v4 body =
-            Expr.Lambda(v1, Expr.Lambda(v2, Expr.Lambda(v3, Expr.Lambda(v4, body))))
-
-        // ---- Public compile functions ----
 
         /// Compile a rate-based (e.g. ODE) model expression into an internal
         /// `RateEquation` for use in model-fitting.
-        let compileRate<[<Measure>] 'timeUnit, [<Measure>] 'stateUnit>
+        /// Currently hard-coded such that 'S = 'C (i.e. is a degenerate backend / scalar).
+        let compileRate<[<Measure>] 'timeUnit, [<Measure>] 'stateUnit, 'S, 'V>
+            (backend: NumericBackend<'S, 'S>)
             parameters
             envKeys
             (expr: ModelExpression<'stateUnit / 'timeUnit>)
-            : ModelSystem.RateEquation<'timeUnit> =
+            : ModelSystem.RateEquation<'S, 'V, 'timeUnit> =
 
-            let pVar = Var("parameters", typeof<TypedTensor<Vector, ``parameter``>>)
+            let pVar = Var("parameters", typeof<FsVector<'S, 'V, ``parameter``>>)
 
             let eVar =
-                Var("environment", typeof<CodedMap<TypedTensor<Scalar, ModelSystem.``environment``>>>)
+                Var("environment", typeof<CodedMap<FsScalar<'S, ModelSystem.``environment``>>>)
 
-            let tVar = Var("time", typeof<TypedTensor<Scalar, 'timeUnit>>)
-            let xVar = Var("state", typeof<TypedTensor<Scalar, 'stateUnit>>)
+            let tVar = Var("time", typeof<FsScalar<'S, 'timeUnit>>)
+            let xVar = Var("state", typeof<FsScalar<'S, 'stateUnit>>)
 
+            let eIndex = envIndexFromKeys envKeys // TODO - USE
             let pIndex = paramIndex parameters
-            let eIndex = envIndexFromKeys envKeys
 
-            let core =
-                buildQuotationCached (tensorOps pIndex eIndex pVar eVar tVar xVar) Map.empty expr
+            let ctx =
+                { GetParameter =
+                    fun name ->
+                        let idx = pIndex.[name]
+
+                        <@
+                            (%%Expr.Var pVar: FsVector<'S, 'V, ``parameter``>)
+                            |> Vector.itemAt backend idx
+                            |> Scalar.toRaw
+                        @>
+                  ParameterIndex = paramIndex parameters
+                  Environment = fun name -> getEnvironment eVar name
+                  GetState = fun name _ -> getEnvironment eVar name
+                  TimeVal = <@ (%%Expr.Var tVar: FsScalar<'S, 'timeUnit>) |> Scalar.toRaw @>
+                  ThisVal = <@ (%%Expr.Var xVar: FsScalar<'S, 'stateUnit>) |> Scalar.toRaw @> }
+
+            // NB The quotation compiler doesn't currently support units. Strip here and reapply later.
+            let exprNoUnit = expr |> fun (ME expr) -> expr |> ME
+            let core: Expr<'S> = buildQuotationCached backend ctx inverseFn Map.empty exprNoUnit
 
             // Convert from 'stateUnit/'timeUnit to internal state/'timeUnit
-            <@ tryAsScalar<ModelSystem.state / 'timeUnit> %core |> Option.get @>
-            |> toLambda4 pVar eVar tVar xVar
-            |> LeafExpressionConverter.EvaluateQuotation
-            |> unbox<ModelSystem.RateEquation<'timeUnit>>
+            let body =
+                <@
+                    %core
+                    |> Scalar.ofRaw backend
+                    |> Scalar.retype<'S, 1, ModelSystem.state / 'timeUnit>
+                @>
 
-        let compileDiscrete<[<Measure>] 'timeUnit, [<Measure>] 'stateUnit>
+            let funcType =
+                typedefof<System.Func<_, _, _, _, _>>.MakeGenericType
+                    [| pVar.Type; eVar.Type; tVar.Type; xVar.Type; body.Type |]
+
+            let compiled =
+                Expr.NewDelegate(funcType, [ pVar; eVar; tVar; xVar ], body)
+                |> LeafExpressionConverter.EvaluateQuotation
+                |> unbox<
+                    System.Func<
+                        FsVector<'S, 'V, ``parameter``>,
+                        CodedMap<FsScalar<'S, ModelSystem.``environment``>>,
+                        FsScalar<'S, 'timeUnit>,
+                        FsScalar<'S, ModelSystem.state>,
+                        FsScalar<'S, ModelSystem.state / 'timeUnit>
+                     >
+                    >
+
+            fun pars env t state -> compiled.Invoke(pars, env, t, state)
+
+        let compileDiscrete<[<Measure>] 'timeUnit, [<Measure>] 'stateUnit, 'S, 'V>
+            (backend: NumericBackend<'S, 'S>)
             parameters
             envKeys
             (expr: ModelExpression<'stateUnit>)
-            : ModelSystem.StateEquation<'timeUnit> =
+            : ModelSystem.StateEquation<'S, 'V, 'timeUnit> =
 
-            let pVar = Var("parameters", typeof<TypedTensor<Vector, ``parameter``>>)
+            let pVar = Var("parameters", typeof<FsVector<'S, 'V, ``parameter``>>)
 
             let eVar =
-                Var("environment", typeof<CodedMap<TypedTensor<Scalar, ModelSystem.``environment``>>>)
+                Var("environment", typeof<CodedMap<FsScalar<'S, ModelSystem.``environment``>>>)
 
-            let tVar = Var("time", typeof<TypedTensor<Scalar, 'timeUnit>>)
-            let xVar = Var("state", typeof<TypedTensor<Scalar, 'stateUnit>>)
+            let tVar = Var("time", typeof<FsScalar<'S, 'timeUnit>>)
+            let xVar = Var("state", typeof<FsScalar<'S, 'stateUnit>>)
 
+            let eIndex = envIndexFromKeys envKeys // TODO - USE
             let pIndex = paramIndex parameters
-            let eIndex = envIndexFromKeys envKeys
 
-            let core =
-                buildQuotationCached (tensorOps pIndex eIndex pVar eVar tVar xVar) Map.empty expr
+            let discreteContext =
+                { GetParameter =
+                    fun name ->
+                        let idx = pIndex.[name]
 
-            <@ tryAsScalar<ModelSystem.state> %core |> Option.get @>
-            |> toLambda4 pVar eVar tVar xVar
-            |> LeafExpressionConverter.EvaluateQuotation
-            |> unbox<ModelSystem.StateEquation<'timeUnit>>
+                        <@
+                            (%%Expr.Var pVar: FsVector<'S, 'V, ``parameter``>)
+                            |> Vector.itemAt backend idx
+                            |> Scalar.toRaw
+                        @>
+                  ParameterIndex = pIndex
+                  Environment = fun name -> getEnvironment eVar name
+                  GetState = fun name _ -> getEnvironment eVar name
+                  TimeVal = <@ (%%Expr.Var tVar: FsScalar<'S, 'timeUnit>) |> Scalar.toRaw @>
+                  ThisVal = <@ (%%Expr.Var xVar: FsScalar<'S, 'stateUnit>) |> Scalar.toRaw @> }
 
-        let compileSimple<[<Measure>] 'u> (expr: ModelExpression<'u>) : float<'u> =
-            let core =
-                buildQuotationCached
-                    (tensorOps
-                        Map.empty
-                        Map.empty
-                        (Var("p", typeof<TypedTensor<Vector, ``parameter``>>))
-                        (Var("e", typeof<CodedMap<TypedTensor<Scalar, ModelSystem.``environment``>>>))
-                        (Var("t", typeof<TypedTensor<Scalar, 1>>))
-                        (Var("x", typeof<TypedTensor<Scalar, 1>>)))
-                    Map.empty
-                    expr
+            // NB The quotation compiler doesn't currently support units. Strip here and reapply later.
+            let exprNoUnit = expr |> fun (ME expr) -> expr |> ME
 
-            let q = <@ tryAsScalar<ModelSystem.state> %core |> Option.get @>
+            let core: Expr<'S> =
+                buildQuotationCached backend discreteContext inverseFn Map.empty exprNoUnit
 
-            match LeafExpressionConverter.EvaluateQuotation q with
-            | :? TypedTensor<Scalar, 'u> as t -> Typed.toFloatScalar t
-            | _ -> failwith "Expected a scalar tensor result"
+            let coreExpr =
+                <@ %core |> Scalar.ofRaw backend |> Scalar.retype<'S, 1, ModelSystem.state> @> // Retype unit back here
 
-        let compileFloat expr =
-            let fpVar = Var("parameters", typeof<Parameter.Pool.ParameterPool>)
-            let feVar = Var("environment", typeof<CodedMap<float>>)
-            let ftVar = Var("time", typeof<float<Time.``time index``>>)
-            let fxVar = Var("thisValue", typeof<float>)
+            let funcType =
+                typedefof<System.Func<_, _, _, _, _>>.MakeGenericType
+                    [| pVar.Type; eVar.Type; tVar.Type; xVar.Type; coreExpr.Type |]
 
-            buildQuotationCached (floatOps fpVar feVar ftVar fxVar) Map.empty expr
-            |> toLambda4 fpVar feVar ftVar fxVar
-            |> LeafExpressionConverter.EvaluateQuotation
-            |> unbox<Parameter.Pool.ParameterPool -> CodedMap<float> -> float<Time.``time index``> -> float -> float>
+            let compiled =
+                Expr.NewDelegate(funcType, [ pVar; eVar; tVar; xVar ], coreExpr)
+                |> LeafExpressionConverter.EvaluateQuotation
+                |> unbox<
+                    System.Func<
+                        FsVector<'S, 'V, ``parameter``>,
+                        CodedMap<FsScalar<'S, ModelSystem.``environment``>>,
+                        FsScalar<'S, 'timeUnit>,
+                        FsScalar<'S, ModelSystem.state>,
+                        FsScalar<'S, ModelSystem.state>
+                     >
+                    >
 
-        let compileMeasure<[<Measure>] 'stateUnit> parameters (expr: ModelExpression<'stateUnit>) =
-            let pVar = Var("parameters", typeof<TypedTensor<Vector, parameter>>)
+            fun pars env t state -> compiled.Invoke(pars, env, t, state)
 
-            let statesVar =
-                Var("states", typeof<CodedMap<TypedTensor<Vector, ModelSystem.state>>>)
 
-            let thisVar = Var("thisVal", typeof<TypedTensor<Scalar, ModelSystem.state>>)
+        // // TODO
+        // let compileSimple<[<Measure>] 'u, 'S,'V> (backend: NumericBackend<'S,'S>) (expr: ModelExpression<'u>) : float<'u> =
+        //     let exprNoUnit = expr |> fun (ME expr) -> expr |> ME
+        //     let ctx = {
+        //         ParameterVar = ()
+        //         ParameterIndex = Map.empty
+        //         Environment = fun _ -> failwith "Environment not supported in measures"
+        //         GetState = fun _ -> failwith "Environment not supported in measures"
+        //         TimeVal = <@ backend.atomic.constants.invalid @>
+        //         ThisVal = <@ backend.atomic.constants.invalid @>
+        //     }
 
+        //     let qCore : Expr<'S> =
+        //         buildQuotationCached
+        //             backend
+        //             ctx
+        //             (inverseFn())
+        //             Map.empty
+        //             exprNoUnit
+
+        //     match LeafExpressionConverter.EvaluateQuotation qCore with
+        //     | :? 'S as raw -> backend.atomic.toFloatS raw |> Units.retype
+        //     | _ -> failwith "Expected a scalar tensor result"
+
+        let compileMeasure<[<Measure>] 'stateUnit, 'S, 'V> backend parameters (expr: ModelExpression<'stateUnit>) =
+
+            let pVar = Var("parameters", typeof<FsVector<'S, 'V, parameter>>)
+            let statesVar = Var("states", typeof<CodedMap<FsVector<'S, 'V, ModelSystem.state>>>)
+            let thisVar = Var("thisVal", typeof<FsScalar<'S, ModelSystem.state>>)
             let tIdxVar = Var("timeIndex", typeof<int>)
+
             let pIndex = paramIndex parameters
 
-            let core =
-                buildQuotationCached (tensorOpsForMeasure pIndex pVar statesVar thisVar tIdxVar) Map.empty expr
+            let ctx =
+                { GetParameter =
+                    fun name ->
+                        let idx = pIndex.[name]
 
-            <@ tryAsScalar<ModelSystem.state> %core |> Option.get @>
+                        <@
+                            (%%Expr.Var pVar: FsVector<'S, 'V, ``parameter``>)
+                            |> Vector.itemAt backend idx
+                            |> Scalar.toRaw
+                        @>
+                  ParameterIndex = pIndex
+                  Environment = fun _ -> failwith "Environment not supported in measures"
+                  GetState =
+                    fun name t ->
+                        <@
+                            let states = %%Expr.Var statesVar: CodedMap<FsVector<'S, 'V, ModelSystem.state>>
+                            let vec = states |> Map.tryFindBy (fun n -> n.Value = name) |> Option.get
+
+                            Vector.itemAt backend ((%%Expr.Var tIdxVar: int) + Units.removeUnitFromInt t) vec
+                            |> Scalar.toRaw
+                        @>
+                  TimeVal = <@ Units.intToFloat (%%Expr.Var tIdxVar: int) |> backend.atomic.fromFloatS @>
+                  ThisVal = <@ (%%Expr.Var thisVar: FsScalar<'S, ModelSystem.state>) |> Scalar.toRaw @> }
+
+            // NB The quotation compiler doesn't currently support units. Strip here and reapply later.
+            let exprNoUnit = expr |> fun (ME expr) -> expr |> ME
+            let core: Expr<'S> = buildQuotationCached backend ctx inverseFn Map.empty exprNoUnit
+
+            <@ %core |> Scalar.ofRaw backend |> Scalar.retype<'S, 1, ModelSystem.state> @> // Retype unit on here
             |> fun body -> Expr.Lambda(pVar, Expr.Lambda(statesVar, Expr.Lambda(thisVar, Expr.Lambda(tIdxVar, body))))
             |> LeafExpressionConverter.EvaluateQuotation
-            |> unbox<ModelSystem.Measurement<'stateUnit>>
+            |> unbox<ModelSystem.Measurement<'S, 'V, 'stateUnit>>
 
-        let compileInitialiser<[<Measure>] 'stateUnit> parameters (expr: ModelExpression<'stateUnit>) =
-            let pVar = Var("parameters", typeof<TypedTensor<Vector, ``parameter``>>)
+        let compileInitialiser<[<Measure>] 'stateUnit, 'S, 'V> backend parameters (expr: ModelExpression<'stateUnit>) =
+
+            let pVar = Var("parameters", typeof<FsVector<'S, 'V, ``parameter``>>)
 
             let eVar =
-                Var("environment", typeof<CodedMap<TypedTensor<Scalar, ModelSystem.``environment``>>>)
+                Var("environment", typeof<CodedMap<FsScalar<'S, ModelSystem.``environment``>>>)
 
-            let bVar =
-                Var("baselines", typeof<CodedMap<TypedTensor<Scalar, ModelSystem.state>>>)
+            let bVar = Var("baselines", typeof<CodedMap<FsScalar<'S, ModelSystem.state>>>)
 
             let pIndex = paramIndex parameters
 
-            let core =
-                buildQuotationCached (tensorOpsForInitialiser pIndex pVar eVar bVar) Map.empty expr
+            let ctx =
+                { GetParameter =
+                    fun name ->
+                        let idx = pIndex.[name]
 
-            <@ tryAsScalar<ModelSystem.state> %core |> Option.get @>
+                        <@
+                            (%%Expr.Var pVar: FsVector<'S, 'V, ``parameter``>)
+                            |> Vector.itemAt backend idx
+                            |> Scalar.toRaw
+                        @>
+                  ParameterIndex = paramIndex parameters
+                  Environment = fun name -> getEnvironment eVar name
+                  GetState =
+                    fun name t ->
+                        if t <> 0<Time.``time index``> then
+                            failwith "'State at' not supported in initialisers. Use 'State' for baseline."
+                        else
+                            <@
+                                (%%Expr.Var bVar: CodedMap<FsScalar<'S, ModelSystem.``state``>>)
+                                |> Map.tryFindBy (fun k -> k.Value = name)
+                                |> fun o ->
+                                    match o with
+                                    | Some o -> o |> Scalar.toRaw
+                                    | None -> failwithf "Baseline state not available for: %s" name
+                            @>
+                  TimeVal =
+                    let n = backend.atomic.fromFloatS nan
+                    <@ n @>
+                  ThisVal = <@ failwith "This keyword not supported in initialisers" @> }
+
+            // NB The quotation compiler doesn't currently support units. Strip here and reapply later.
+            let exprNoUnit = expr |> fun (ME expr) -> expr |> ME
+            let core: Expr<'S> = buildQuotationCached backend ctx inverseFn Map.empty exprNoUnit
+
+            <@ %core |> Scalar.ofRaw backend |> Scalar.retype<'S, 1, ModelSystem.state> @> // Retype unit on here.
             |> fun body -> Expr.Lambda(pVar, Expr.Lambda(eVar, Expr.Lambda(bVar, body)))
             |> LeafExpressionConverter.EvaluateQuotation
-            |> unbox<ModelSystem.Initialiser<'stateUnit>>
+            |> unbox<ModelSystem.Initialiser<'S, 'V, 'stateUnit>>
 
 
     /// Computes a `ModelExpression` given the current time, value,
     /// environment, and parameter pool.
-    let compute
+    let computeRate
+        (engine: Numerics.NumericEngine<'S, 'V, 'M>)
         x
-        (t: float<Time.``time index``>)
-        (pool: Parameter.Pool.ParameterPool)
-        (environment: CodedMap<float>)
+        t
+        pool
+        (environment: CodedMap<Numerics.Typed.FsScalar<'S, ModelSystem.environment>>)
         ex
-        : float =
-        ExpressionCompiler.compileFloat ex pool environment t x
+        =
+        ExpressionCompiler.compileRate engine.scalarBackend pool (Seq.toList environment.Keys) ex
+        |> fun f -> f (Parameter.Pool.toVectorWithKeysReal engine pool |> snd) environment t x
 
-    let computeT x t pool (environment: CodedMap<Tensors.TypedTensor<Tensors.Scalar, ModelSystem.environment>>) ex =
-        let eIndex, eScalar =
-            environment |> Seq.toList |> List.map (fun kv -> kv.Key, kv.Value) |> List.unzip
-        // let eVector = eScalar |> List.toArray |> Tensors.Typed.stack1D
-        ExpressionCompiler.compileRate pool eIndex ex
-        |> fun f -> f (Parameter.Pool.toTensorWithKeysReal pool |> snd) environment t x
+    let compute
+        (engine: Numerics.NumericEngine<'S, 'V, 'M>)
+        x
+        t
+        pool
+        (environment: CodedMap<Numerics.Typed.FsScalar<'S, ModelSystem.environment>>)
+        ex
+        =
+        ExpressionCompiler.compileDiscrete engine.scalarBackend pool (Seq.toList environment.Keys) ex
+        |> fun f -> f (Parameter.Pool.toVectorWithKeysReal engine pool |> snd) environment t x
 
 
     module ExpressionParser =
@@ -1046,426 +1024,396 @@ module Language =
                 | _ -> return ()
             }
 
-
     /// Scaffolds a `ModelSystem` for fitting with Bristlecone.
-    module ModelBuilder =
-
-        type Discrete = Discrete
-        type Continuous = Continuous
-
-        // A compiled-at-the-end equation, but with a closure that captures its typed expression
-        type EquationThunk<[<Measure>] 'time> =
-            | Discrete of
-                ShortCode.ShortCode *
-                (Parameter.Pool.ParameterPool -> ShortCode.ShortCode list -> ModelSystem.StateEquation<'time>)
-            | Rate of
-                ShortCode.ShortCode *
-                (Parameter.Pool.ParameterPool -> ShortCode.ShortCode list -> ModelSystem.RateEquation<'time>)
-
-        type MeasureThunk<[<Measure>] 'u> =
-            ShortCode.ShortCode * (Parameter.Pool.ParameterPool -> ModelSystem.Measurement<'u>)
-
-        type InitialiserThunk<[<Measure>] 'u> =
-            ShortCode.ShortCode * (Parameter.Pool.ParameterPool -> ModelSystem.Initialiser<'u>)
-
-        type LikelihoodThunk = unit -> ModelSystem.Likelihood<ModelSystem.state>
-
-        type ModelFragment<[<Measure>] 'time> =
-            | EquationFragment of ExpressionParser.Requirement list * EquationThunk<'time>
-            | ParameterFragment of Parameter.Pool.AnyParameter
-            | LikelihoodFragment of LikelihoodThunk
-            | MeasureFragment of ExpressionParser.Requirement list * MeasureThunk<ModelSystem.state>
-            | InitialiserFragment of ExpressionParser.Requirement list * InitialiserThunk<ModelSystem.state>
-
-        type EquationFragment<[<Measure>] 'stateUnit, [<Measure>] 'timeUnit> =
-            | DiscreteEq of ModelExpression<'stateUnit>
-            | RateEq of ModelExpression<'stateUnit / 'timeUnit>
-
-        type ModelBuilder<'mode, [<Measure>] 'time> =
-            private | ModelBuilder of Map<ShortCode.ShortCode * bool, ModelFragment<'time>> * bool
-
-        let create<'mode, [<Measure>] 'time> isDiscrete : unit -> ModelBuilder<'mode, 'time> =
-            fun () ->
-                (Map.empty<ShortCode.ShortCode * bool, ModelFragment<'time>>, isDiscrete)
-                |> ModelBuilder
-
-        let internal unwrap (ModelBuilder(m, isDiscrete)) = m, isDiscrete
-
-        module Measurement =
-            let adapt<[<Measure>] 'u> (m: ModelSystem.Measurement<'u>) : ModelSystem.Measurement<ModelSystem.state> =
-                fun p s sThis i -> (m p s sThis i).Value |> Tensors.tryAsScalar<ModelSystem.state> |> Option.get
-
-        module Likelihood =
-
-            open ModelSystem
-
-            let contramap<[<Measure>] 'u> (l: ModelSystem.Likelihood<'u>) : ModelSystem.Likelihood<ModelSystem.state> =
-                { RequiredCodes = l.RequiredCodes
-                  RequiredParameters = l.RequiredParameters
-                  Evaluate =
-                    fun param series ->
-                        let s =
-                            series
-                            |> Map.map (fun _ v ->
-                                { Expected = v.Expected |> Tensors.Typed.retype<ModelSystem.state, 'u, Tensors.Vector>
-                                  Observed = v.Observed |> Tensors.Typed.retype<ModelSystem.state, 'u, Tensors.Vector> })
-
-                        l.Evaluate param s }
-
-        module private Add =
-
-            let equationRate<[<Measure>] 'time, [<Measure>] 'state>
-                (name: string)
-                (expr: ModelExpression<'state / 'time>)
-                : ModelFragment<'time> =
-                let sc = ShortCode.create name |> Option.get
-                let (ME eUntyped) = expr
-                let envReqs = ExpressionParser.requirements eUntyped |> Writer.run |> snd
-                EquationFragment(envReqs, Rate(sc, (fun p e -> ExpressionCompiler.compileRate<'time, 'state> p e expr)))
-
-            let equationDiscrete<[<Measure>] 'time, [<Measure>] 'state>
-                (name: string)
-                (expr: ModelExpression<'state>)
-                : ModelFragment<'time> =
-                let sc = ShortCode.create name |> Option.get
-                let (ME eUntyped) = expr
-                let envReqs = ExpressionParser.requirements eUntyped |> Writer.run |> snd
-
-                EquationFragment(
-                    envReqs,
-                    Discrete(sc, (fun p e -> ExpressionCompiler.compileDiscrete<'time, 'state> p e expr))
-                )
-
-            let measure<[<Measure>] 'time, [<Measure>] 'u>
-                (name: string)
-                (expr: ModelExpression<'state>)
-                : ModelFragment<'time> =
-                let sc: ShortCode.ShortCode = ShortCode.create name |> Option.get
-                let (ME eUntyped) = expr
-                let envReqs = ExpressionParser.requirements eUntyped |> Writer.run |> snd
-
-                MeasureFragment(
-                    envReqs,
-                    (sc, (fun p -> ExpressionCompiler.compileMeasure<'u> p expr |> Measurement.adapt))
-                )
-
-            let initialiser<[<Measure>] 'time, [<Measure>] 'u>
-                (name: string)
-                (expr: ModelExpression<'state>)
-                : ModelFragment<'time> =
-                let sc: ShortCode.ShortCode = ShortCode.create name |> Option.get
-                let (ME eUntyped) = expr
-                let envReqs = ExpressionParser.requirements eUntyped |> Writer.run |> snd
-
-                InitialiserFragment(
-                    envReqs,
-                    (sc,
-                     (fun p ->
-                         let ini = ExpressionCompiler.compileInitialiser<'u> p expr
-                         fun p e s -> (ini p e s).Value |> Tensors.tryAsScalar<ModelSystem.state> |> Option.get))
-                )
-
-            let likelihood<[<Measure>] 'time, [<Measure>] 'u> (l: ModelSystem.Likelihood<'u>) : ModelFragment<'time> =
-                let toInternal () = Likelihood.contramap<'u> l
-                LikelihoodFragment toInternal
-
-        let add<'mode, [<Measure>] 'time>
-            (name: string)
-            (frag: ModelFragment<'time>)
-            (mb: ModelBuilder<'mode, 'time>)
-            : ModelBuilder<'mode, 'time> =
-            let (ModelBuilder(m, disc)) = mb
-
-            let sc =
-                ShortCode.create name
-                |> Option.defaultWith (fun () -> failwithf "Bad short code %s" name)
-
-            if m.ContainsKey(sc, frag.IsInitialiserFragment) then
-                failwithf "Duplicate code [%s]" name
-
-            ModelBuilder(m.Add((sc, frag.IsInitialiserFragment), frag), disc)
-
-        let addEquationRate
-            (name: ShortCode.ShortCode)
-            (expr: ModelExpression<'u / 'time>)
-            (mb: ModelBuilder<Continuous, 'time>)
-            =
-            add name.Value (Add.equationRate<'time, 'state> name.Value expr) mb
-
-        let addEquationDiscrete
-            (name: ShortCode.ShortCode)
-            (expr: ModelExpression<'u>)
-            (mb: ModelBuilder<Discrete, 'time>)
-            =
-            add name.Value (Add.equationDiscrete name.Value expr) mb
-
-        let includeMeasure<'mode, [<Measure>] 'time, [<Measure>] 'u>
-            name
-            (m: ModelExpression<'u>)
-            (mb: ModelBuilder<'mode, 'time>)
-            : ModelBuilder<'mode, 'time> =
-            add name (Add.measure<'time, 'u> name m) mb
-
-        let initialiseStateWith<'mode, [<Measure>] 'time, [<Measure>] 'u>
-            name
-            (m: ModelExpression<'u>)
-            (mb: ModelBuilder<'mode, 'time>)
-            : ModelBuilder<'mode, 'time> =
-            add name (Add.initialiser<'time, 'u> name m) mb
-
-        let useLikelihood<[<Measure>] 'u, [<Measure>] 'time>
-            (l: ModelSystem.Likelihood<'u>)
-            (mb: ModelBuilder<'mode, 'time>)
-            : ModelBuilder<'mode, 'time> =
-            add "likelihood" (Add.likelihood<'time, 'u> l) mb
-
-        let compile builder : ModelSystem.ModelSystem<'time> =
-            let m, isDiscrete = unwrap builder
-
-            // Partition fragments
-            let likelihoods =
-                m
-                |> Map.toSeq
-                |> Seq.choose (function
-                    | _, LikelihoodFragment f -> Some f
-                    | _ -> None)
-                |> Seq.toList
-
-            let measures =
-                m
-                |> Map.toSeq
-                |> Seq.choose (function
-                    | c, MeasureFragment(reqs, m) -> Some(fst c, m)
-                    | _ -> None)
-                |> Map.ofSeq
-
-            let initialisers =
-                m
-                |> Map.toSeq
-                |> Seq.choose (function
-                    | c, InitialiserFragment(reqs, m) -> Some(fst c, m)
-                    | _ -> None)
-                |> Map.ofSeq
-
-            let equations =
-                m
-                |> Map.toSeq
-                |> Seq.choose (function
-                    | c, EquationFragment(reqs, e) -> Some(fst c, e)
-                    | _ -> None)
-                |> Map.ofSeq
-
-            // Validate likelihoods
-            let likelihood =
-                match likelihoods with
-                | [ f ] -> f ()
-                | [] -> failwith "You did not specify a likelihood function."
-                | _ -> failwith "Multiple likelihoods specified."
-
-            let parameters =
-                m
-                |> Map.toSeq
-                |> Seq.choose (function
-                    | c, ParameterFragment p -> Some(fst c, p)
-                    | _ -> None)
-                |> Seq.append likelihood.RequiredParameters
-                |> Map.ofSeq
-                |> Parameter.Pool.Pool
-
-            let reqs =
-                m
-                |> Map.toSeq
-                |> Seq.collect (function
-                    | kv ->
-                        match snd kv with
-                        | ModelFragment.EquationFragment(r, _) -> r
-                        | ModelFragment.MeasureFragment(r, _) -> r
-                        | ModelFragment.InitialiserFragment(r, _) -> r
-                        | _ -> [])
-
-            let envKeys =
-                reqs
-                |> Seq.choose (fun r ->
-                    match r with
-                    | ExpressionParser.Requirement.EnvironmentRequirement e ->
-                        Some(e |> ShortCode.create |> Option.get)
-                    | _ -> None)
-                |> Seq.toList
-
-            // Compile equations by invoking thunks
-            let eqs =
-                if isDiscrete then
-                    equations
-                    |> Map.map (fun _ ->
-                        function
-                        | Discrete(_sc, k) -> k parameters envKeys
-                        | _ -> failwith "Expected discrete eq")
-                    |> ModelSystem.DifferenceEqs
-                else
-                    equations
-                    |> Map.map (fun _ ->
-                        function
-                        | Rate(_sc, k) -> k parameters envKeys
-                        | _ -> failwith "Expected rate eq")
-                    |> ModelSystem.DifferentialEqs
-
-            match eqs with
-            | ModelSystem.DifferenceEqs e ->
-                if e.IsEmpty then
-                    failwith "No equations added. Models require at least one difference / differential equation."
-            | ModelSystem.DifferentialEqs e ->
-                if e.IsEmpty then
-                    failwith "No equations added. Models require at least one difference / differential equation."
-
-            // Compile measures and initialisers by invoking thunks
-            let measures = measures |> Map.map (fun _ (_, m) -> m parameters)
-            let initialisers = initialisers |> Map.map (fun _ (_, m) -> m parameters)
-
-            { NegLogLikelihood = likelihood
-              Parameters = parameters
-              EnvironmentKeys = envKeys
-              Initialisers = initialisers
-              Equations = eqs
-              Measures = measures }
-
-
-    /// Terms for scaffolding a model system for use with Bristlecone.
     module Model =
 
-        /// The default Bristlecone model is continuous-time.
-        let empty<[<Measure>] 'time> : ModelBuilder.ModelBuilder<ModelBuilder.Continuous, 'time> =
-            ModelBuilder.create false ()
+        type Fragment = ExpressionParser.Requirement list * Untyped.ModelExpressionUntyped
 
-        /// An empty continuous-time model.
-        let continuous<[<Measure>] 'time> : ModelBuilder.ModelBuilder<ModelBuilder.Continuous, 'time> =
-            empty
+        type EquationFragment =
+            | Discrete of Fragment
+            | Rate of Fragment
 
-        /// An empty discrete-time model.
-        let discrete<[<Measure>] 'time> : ModelBuilder.ModelBuilder<ModelBuilder.Discrete, 'time> =
-            ModelBuilder.create true ()
+        // type LikelihoodFragment<'S,'V> =
+        //     { RequiredCodes: ModelSystem.LikelihoodRequirement list
+        //       RequiredParameters: (ShortCode.ShortCode * Parameter.Pool.ParameterNoUnit) list
+        //       Evaluate: ModelSystem.Likelihood<'S,'V,ModelSystem.state> }
 
-        let addRateEquation<[<Measure>] 'time, [<Measure>] 'state>
+        type ModelDescriptionState<'S, 'V> =
+            { States: Map<ShortCode.ShortCode, (EquationFragment * Fragment option)>
+              Measures: Map<ShortCode.ShortCode, Fragment>
+              Parameters: Map<ShortCode.ShortCode, Parameter.Pool.ParameterNoUnit>
+              Likelihood: ModelSystem.Likelihood<'S, 'V, ModelSystem.state> option }
+
+        type DiscreteTime = DiscreteTime
+        type ContinuousTime = ContinuousTime
+
+        type NoNumEngine = Placeholder
+
+        // type NotReady = NotReady
+        // type SimulationOnly = SimulationOnly
+
+        type ModelDescription<[<Measure>] 'time, 'TimeMode, 'S, 'V> =
+            private | ModelBuilder of ModelDescriptionState<'S, 'V>
+
+        let private empty'<[<Measure>] 'time, 'TimeMode, 'S, 'V> () : ModelDescription<'time, 'TimeMode, 'S, 'V> =
+            ModelBuilder
+                { States = Map.empty
+                  Measures = Map.empty
+                  Parameters = Map.empty
+                  Likelihood = None }
+
+        let internal unwrap (ModelBuilder m) = m
+
+        let empty<[<Measure>] 'time> : ModelDescription<'time, ContinuousTime, NoNumEngine, NoNumEngine> =
+            empty' ()
+
+        let discrete<[<Measure>] 'time> : ModelDescription<'time, DiscreteTime, NoNumEngine, NoNumEngine> =
+            empty' ()
+
+        let continuous<[<Measure>] 'time> : ModelDescription<'time, ContinuousTime, NoNumEngine, NoNumEngine> =
+            empty' ()
+
+        let private updateState
+            fn
+            (mb: ModelDescription<'u, 'TimeMode, 'S, 'V>)
+            : ModelDescription<'u, 'TimeMode, 'S, 'V> =
+            let oldState = unwrap mb
+            ModelBuilder(fn oldState)
+
+        let addRateEquation<[<Measure>] 'time, [<Measure>] 'state, 'S, 'V>
             (name: StateId<'state>)
             (expr: ModelExpression<'state / 'time>)
-            (mb: ModelBuilder.ModelBuilder<ModelBuilder.Continuous, 'time>)
+            (mb: ModelDescription<'time, ContinuousTime, 'S, 'V>)
             =
-            let (StateIdInner name) = name
-            ModelBuilder.addEquationRate name expr mb
+            let (ME eUntyped) = expr
+            let reqs = ExpressionParser.requirements eUntyped |> Writer.run |> snd
+            let frag = Rate(reqs, eUntyped)
 
-        let addDiscreteEquation<[<Measure>] 'time, [<Measure>] 'state>
+            let existingEq = (unwrap mb).States |> Map.tryFind name.Code
+
+            match existingEq with
+            | Some _ -> failwithf "Cannot add two states with the same name (%s)" name.Code.Value
+            | None ->
+                updateState
+                    (fun state ->
+                        { state with
+                            States = state.States |> Map.add name.Code (frag, None) })
+                    mb
+
+        let addDiscreteEquation<[<Measure>] 'time, [<Measure>] 'state, 'S, 'V>
             (name: StateId<'state>)
             (expr: ModelExpression<'state>)
-            (mb: ModelBuilder.ModelBuilder<ModelBuilder.Discrete, 'time>)
-            : ModelBuilder.ModelBuilder<ModelBuilder.Discrete, 'time> =
-            let (StateIdInner name) = name
-            ModelBuilder.addEquationDiscrete name expr mb
+            (mb: ModelDescription<'time, DiscreteTime, 'S, 'V>)
+            : ModelDescription<'time, DiscreteTime, 'S, 'V> =
+            let (ME eUntyped) = expr
+            let reqs = ExpressionParser.requirements eUntyped |> Writer.run |> snd
+            let frag = Discrete(reqs, eUntyped)
 
-        let estimateParameter<'mode, [<Measure>] 'time, [<Measure>] 'u>
+            let existingEq = (unwrap mb).States |> Map.tryFind name.Code
+
+            match existingEq with
+            | Some _ -> failwithf "Cannot add two states with the same name (%s)" name.Code.Value
+            | None ->
+                updateState
+                    (fun state ->
+                        { state with
+                            States = state.States |> Map.add name.Code (frag, None) })
+                    mb
+
+        /// Used for scaffolding components into hypotheses internally.
+        let internal estimateParameter'<[<Measure>] 'time, [<Measure>] 'u, 'TimeMode, 'S, 'V>
+            (p: Parameter.Pool.ParameterNoUnit)
+            (name: ShortCode.ShortCode)
+            (mb: ModelDescription<'time, 'TimeMode, 'S, 'V>)
+            =
+            match (unwrap mb).Parameters |> Map.tryFind name with
+            | Some _ -> failwithf "Cannot add two states with the same name (%s)" name.Value
+            | None ->
+                updateState
+                    (fun state ->
+                        { state with
+                            Parameters = state.Parameters |> Map.add name p })
+                    mb
+
+        let estimateParameter<[<Measure>] 'time, [<Measure>] 'u, 'TimeMode, 'S, 'V>
             (p: IncludedParameter<'u>)
-            (builder: ModelBuilder.ModelBuilder<'mode, 'time>)
+            (mb: ModelDescription<'time, 'TimeMode, 'S, 'V>)
             =
             let (ParamIdInner name) = p.ParamId
-            let boxed = Parameter.Pool.boxParam<'u> name.Value p.Parameter
-            ModelBuilder.add name.Value (ModelBuilder.ParameterFragment boxed) builder
+            let boxed = Parameter.Pool.stripUnit<'u> name.Value p.Parameter
+            estimateParameter' boxed name mb
 
-        let addMeasure<'mode, [<Measure>] 'time, [<Measure>] 'u>
+        let addMeasure<[<Measure>] 'time, [<Measure>] 'u, 'TimeMode, 'S, 'V>
             (name: MeasureId<'u>)
             (measure: ModelExpression<'u>)
-            (builder: ModelBuilder.ModelBuilder<'mode, 'time>)
-            : ModelBuilder.ModelBuilder<'mode, 'time> =
-            let (MeasureIdInner name) = name
-            ModelBuilder.includeMeasure name.Value measure builder
+            (mb: ModelDescription<'time, 'TimeMode, 'S, 'V>)
+            : ModelDescription<'time, 'TimeMode, 'S, 'V> =
+            let (ME eUntyped) = measure
+            let envReqs = ExpressionParser.requirements eUntyped |> Writer.run |> snd
 
-        let initialiseHiddenStateWith<'mode, [<Measure>] 'time, [<Measure>] 'u>
+            match (unwrap mb).Measures |> Map.tryFind name.Code with
+            | Some _ -> failwithf "Cannot add two measures with the same name (%s)" name.Code.Value
+            | None ->
+                updateState
+                    (fun state ->
+                        { state with
+                            Measures = state.Measures |> Map.add name.Code (envReqs, eUntyped) })
+                    mb
+
+        let initialiseHiddenStateWith<[<Measure>] 'time, [<Measure>] 'u, 'TimeMode, 'S, 'V>
             (name: StateId<'u>)
             (initialiser: ModelExpression<'u>)
-            (builder: ModelBuilder.ModelBuilder<'mode, 'time>)
-            : ModelBuilder.ModelBuilder<'mode, 'time> =
-            let (StateIdInner name) = name
-            ModelBuilder.initialiseStateWith name.Value initialiser builder
+            (mb: ModelDescription<'time, 'TimeMode, 'S, 'V>)
+            : ModelDescription<'time, 'TimeMode, 'S, 'V> =
+            let (ME eUntyped) = initialiser
+            let envReqs = ExpressionParser.requirements eUntyped |> Writer.run |> snd
 
-        let useLikelihoodFunction (likelihoodFn: ModelSystem.Likelihood<'u>) builder =
-            ModelBuilder.add "likelihood" (ModelBuilder.LikelihoodFragment(fun () -> likelihoodFn)) builder
+            let existingEq = (unwrap mb).States |> Map.tryFind name.Code
 
-        let compile = ModelBuilder.compile
+            match existingEq with
+            | None -> failwithf "You must add the equation before adding an initialiser (%s)" name.Code.Value
+            | Some eq ->
+                let frag =
+                    match eq with
+                    | Rate f, _ -> Rate f, Some(envReqs, eUntyped)
+                    | Discrete f, _ -> Discrete f, Some(envReqs, eUntyped)
 
+                updateState
+                    (fun state ->
+                        { state with
+                            States = state.States |> Map.add name.Code frag })
+                    mb
 
-    module ModelSystemDsl =
+        let useLikelihoodFunction<[<Measure>] 'time, 'TimeMode, 'S1, 'V1, 'S2, 'V2>
+            (l: ModelSystem.Likelihood<'S2, 'V2, ModelSystem.state>)
+            (mb: ModelDescription<'time, 'TimeMode, 'S1, 'V1>)
+            : ModelDescription<'time, 'TimeMode, 'S2, 'V2> =
+            let oldState = unwrap mb
 
-        // Structural flags
-        type Missing = Missing
-        type Present = Present
-
-        /// Builder state tracks:
-        /// - 'time: unit of the time index (e.g., days)
-        /// - 'Kind: Discrete | Continuous (marker type)
-        /// - 'HasEq / 'HasLike: compile-time presence flags
-        type ModelBuilderState<'mode, [<Measure>] 'time, 'HasEq, 'HasLike> =
-            private
-                { Inner: ModelBuilder.ModelBuilder<'mode, 'time> }
-
-        let emptyState<[<Measure>] 'time>
-            isDiscrete
-            : ModelBuilderState<ModelBuilder.Continuous, 'time, Missing, Missing> =
-            { Inner = ModelBuilder.create isDiscrete () }
-
-        type ModelSystemBuilder<[<Measure>] 'time>(isDiscrete) =
-            member _.Yield(_) = emptyState<'time> isDiscrete
-            member _.Delay(f) = f ()
-
-            [<CustomOperation("estimate")>]
-            member _.Parameter<[<Measure>] 'u, 'E, 'L>
-                (state: ModelBuilderState<'mode, 'time, 'E, 'L>, p: IncludedParameter<'u>)
-                =
-                { Inner = Model.estimateParameter p state.Inner }
-
-            [<CustomOperation("equationDiscrete")>]
-            member _.EquationDiscrete
-                (
-                    state: ModelBuilderState<ModelBuilder.Discrete, 'time, 'E, 'L>,
-                    sid: StateId<'u>,
-                    expr: ModelExpression<'u>
-                ) : ModelBuilderState<ModelBuilder.Discrete, 'time, Present, 'L> =
-                let (StateIdInner sc) = sid
-                { Inner = ModelBuilder.addEquationDiscrete sc expr state.Inner }
-
-            [<CustomOperation("equationRate")>]
-            member _.EquationRate
-                (
-                    state: ModelBuilderState<ModelBuilder.Continuous, 'time, 'E, 'L>,
-                    sid: StateId<'u>,
-                    expr: ModelExpression<'u / 'time>
-                ) : ModelBuilderState<ModelBuilder.Continuous, 'time, Present, 'L> =
-                let (StateIdInner sc) = sid
-                { Inner = ModelBuilder.addEquationRate sc expr state.Inner }
-
-            [<CustomOperation("measure")>]
-            member _.Measure<[<Measure>] 'u, 'E, 'L>
-                (state: ModelBuilderState<'mode, 'time, 'E, 'L>, mid: MeasureId<'u>, data)
-                =
-                { Inner = Model.addMeasure mid data state.Inner }
-
-            [<CustomOperation("initialise")>]
-            member _.Measure<[<Measure>] 'u, 'E, 'L>
-                (state: ModelBuilderState<'mode, 'time, 'E, 'L>, sid: StateId<'u>, initFn)
-                =
-                { Inner = Model.initialiseHiddenStateWith sid initFn state.Inner }
-
-            /// Add exactly one likelihood function.
-            [<CustomOperation("likelihood")>]
-            member _.Likelihood<'E>
-                (state: ModelBuilderState<'mode, 'time, 'E, Missing>, fn)
-                : ModelBuilderState<'mode, 'time, 'E, Present> =
-                { Inner = Model.useLikelihoodFunction fn state.Inner }
-
-            member _.Run(state: ModelBuilderState<'mode, 'time, Present, Present>) = ModelBuilder.compile state.Inner
+            { Likelihood = Some l
+              States = oldState.States
+              Measures = oldState.Measures
+              Parameters = oldState.Parameters }
+            |> ModelBuilder
 
 
-    let modelDiscrete<[<Measure>] 'time> : ModelSystemDsl.ModelSystemBuilder<'time> =
-        ModelSystemDsl.ModelSystemBuilder true
+        module Compile =
 
-    let modelContinuous<[<Measure>] 'time> : ModelSystemDsl.ModelSystemBuilder<'time> =
-        ModelSystemDsl.ModelSystemBuilder false
+            open Bristlecone.Numerics
+
+            let internal assertParams parameters requirements likelihoodRequired states =
+                let present = Map.keys parameters |> Set.ofSeq
+
+                let requiredParams =
+                    requirements
+                    |> List.choose (fun r ->
+                        match r with
+                        | ExpressionParser.Requirement.ParameterRequirement e ->
+                            Some(e |> ShortCode.create |> Option.get)
+                        | _ -> None)
+                    |> List.append likelihoodRequired
+                    |> Set.ofList
+
+                if present <> requiredParams then
+                    let unnecessary = Set.difference present requiredParams
+
+                    if not unnecessary.IsEmpty then
+                        failwithf "The following parameters were specified but are unnecessary: %A" unnecessary
+
+                    let missing = Set.difference requiredParams present
+
+                    if not missing.IsEmpty then
+                        failwithf "The following parameters are required, but were not set: %A" missing
+
+
+            /// Compiles an expression-based model system into lower-level numerical
+            /// types, ready for use in Bristlecone inference or simulation.
+            let compile
+                (numEngine: NumericEngine<'S, 'V, 'M>)
+                (mb: ModelDescription<'time, 'TimeMode, 'S, 'V>)
+                : ModelSystem.ModelSystem<'S, 'V, 'time> =
+
+                let (ModelBuilder builder) = mb
+
+                let likelihoodReqs =
+                    builder.Likelihood
+                    |> Option.map (fun l -> l.RequiredParameters |> List.map fst)
+                    |> Option.defaultValue []
+
+                let requirements =
+                    [ builder.States
+                      |> Seq.map (fun kv ->
+                          match kv.Value |> fst with
+                          | Rate(reqs, _) -> reqs
+                          | Discrete(reqs, _) -> reqs)
+                      builder.Measures |> Seq.map (fun kv -> kv.Value |> fst) ]
+                    |> Seq.concat
+                    |> Seq.concat
+                    |> Seq.toList
+                    |> List.distinct
+
+                assertParams builder.Parameters requirements likelihoodReqs builder.States
+
+                // Add likelihood parameters? Is this needed now?
+                let parameters = builder.Parameters |> Parameter.Pool.Pool
+
+                let requiredEnvVars =
+                    requirements
+                    |> List.choose (fun r ->
+                        match r with
+                        | ExpressionParser.Requirement.EnvironmentRequirement e ->
+                            Some(e |> ShortCode.create |> Option.get)
+                        | _ -> None)
+
+                let intialisers =
+                    builder.States
+                    |> Seq.choose (fun kv -> kv.Value |> snd |> Option.map (fun initi -> kv.Key, snd initi))
+                    |> Map.ofSeq
+                    |> Map.map (fun _ initi ->
+                        ExpressionCompiler.compileInitialiser numEngine.scalarBackend parameters (ME initi))
+
+                let diffEqs =
+                    builder.States
+                    |> Seq.choose (fun kv ->
+                        match fst kv.Value with
+                        | Discrete(_, expr) -> Some(kv.Key, expr)
+                        | _ -> None)
+                    |> Seq.toList
+
+                let continEqs =
+                    builder.States
+                    |> Seq.choose (fun kv ->
+                        match fst kv.Value with
+                        | Rate(_, expr) -> Some(kv.Key, expr)
+                        | _ -> None)
+                    |> Seq.toList
+
+                if continEqs.Length + diffEqs.Length = 0 then
+                    failwith "No equations specified."
+
+                if continEqs.Length > 0 && diffEqs.Length > 0 then
+                    failwith "Specified both rate-based and discrete equations, which not not permitted."
+
+                let stateEqs: ModelSystem.ModelForm<'S, 'V, 'time> =
+                    match diffEqs.Length, continEqs.Length with
+                    | _, 0 ->
+                        diffEqs
+                        |> List.map (fun (c, expr) ->
+                            c,
+                            ExpressionCompiler.compileDiscrete
+                                numEngine.scalarBackend
+                                parameters
+                                requiredEnvVars
+                                (ME expr))
+                        |> Map.ofList
+                        |> ModelSystem.DifferenceEqs
+                    | 0, _ ->
+                        continEqs
+                        |> List.map (fun (c, expr) ->
+                            c,
+                            ExpressionCompiler.compileRate numEngine.scalarBackend parameters requiredEnvVars (ME expr))
+                        |> Map.ofList
+                        |> ModelSystem.DifferentialEqs
+                    | _ -> failwith "Mixture of discrete and continuous-time equations specified."
+
+                let measures =
+                    builder.Measures
+                    |> Map.map (fun _ (_, expr) ->
+                        ExpressionCompiler.compileMeasure numEngine.scalarBackend parameters (ME expr))
+
+                let likelihood =
+                    builder.Likelihood
+                    |> Option.defaultWith (fun _ -> failwith "No likelihood function specified.")
+
+                { NegLogLikelihood = likelihood // TODO
+                  Parameters = parameters
+                  EnvironmentKeys = requiredEnvVars
+                  Initialisers = intialisers
+                  Equations = stateEqs
+                  Measures = measures }
+
+        /// Pre-compile a model system for use in Bristlecone.
+        /// Uses the default numeric engine (FsDiff).
+        let compile mb =
+            Compile.compile Numerics.Backends.FsDiff.engine mb
+
+        /// Pre-compile a model system for use in Bristlecone.
+        /// Specify a custom numeric engine that matches the estimation
+        /// engine that you will use.
+        let compileWith (numEng: Numerics.NumericEngine<'S, 'V, 'M>) mb = Compile.compile numEng mb
+
+
+        module ComputationExpression =
+
+            // Phantom types for tracking whether model has parts or not:
+            type Missing = Missing
+            type Present = Present
+
+            type CeState<[<Measure>] 'time, 'TimeMode, 'HasEq, 'HasLike, 'S, 'V> =
+                private
+                    { Inner: ModelDescription<'time, 'TimeMode, 'S, 'V> }
+
+            let emptyState<[<Measure>] 'time>
+                : CeState<'time, ContinuousTime, Missing, Missing, NoNumEngine, NoNumEngine> =
+                { Inner = continuous }
+
+            let emptyDiscrete<[<Measure>] 'time>
+                : CeState<'time, DiscreteTime, Missing, Missing, NoNumEngine, NoNumEngine> =
+                { Inner = discrete }
+
+            type ModelSystemBuilder<[<Measure>] 'time>() =
+                member _.Yield(_) = emptyState<'time>
+                member _.Delay(f) = f ()
+
+                member _.Zero() =
+                    fun (state: CeState<'time, ContinuousTime, Present, Present, 'S, 'V>) -> state.Inner
+
+                // member _.Return(backend: Numerics.NumericEngine<'S,'V,'M>) =
+                //     fun (state: CeState<'time, ContinuousTime, Present, Present>) ->
+                //         Compile.compile backend state.Inner
+
+                [<CustomOperation("estimate")>]
+                member _.Parameter<[<Measure>] 'u, 'E, 'L, 'S, 'V>
+                    (state: CeState<'time, ContinuousTime, 'E, 'L, 'S, 'V>, p: IncludedParameter<'u>)
+                    =
+                    { Inner = estimateParameter p state.Inner }
+
+                // [<CustomOperation("equation")>]
+                // member _.Equation
+                //     (state: CeState<'time, ContinuousTime, 'E, 'L>, sid: StateId<'u>, expr: ModelExpression<'u>)
+                //     : CeState<'time,ContinuousTime, Present, 'L> =
+                //     { Inner = addRateEquation sid expr state.Inner }
+
+                [<CustomOperation("measure")>]
+                member _.Measure<[<Measure>] 'u, 'E, 'L, 'S, 'V>
+                    (state: CeState<'time, ContinuousTime, 'E, 'L, 'S, 'V>, mid: MeasureId<'u>, data)
+                    =
+                    { Inner = addMeasure mid data state.Inner }
+
+                [<CustomOperation("initialise")>]
+                member _.Init<[<Measure>] 'u, 'E, 'L, 'S, 'V>
+                    (state: CeState<'time, ContinuousTime, 'E, 'L, 'S, 'V>, sid: StateId<'u>, initFn)
+                    =
+                    { Inner = initialiseHiddenStateWith sid initFn state.Inner }
+
+                /// Add exactly one likelihood function.
+                [<CustomOperation("likelihood")>]
+                member _.Likelihood<'E, 'S, 'V, 'S2, 'V2>
+                    (
+                        state: CeState<'time, ContinuousTime, 'E, Missing, 'S, 'V>,
+                        fn: ModelSystem.Likelihood<'S2, 'V2, ModelSystem.state>
+                    ) : CeState<'time, ContinuousTime, 'E, Present, 'S2, 'V2> =
+                    { Inner = useLikelihoodFunction fn state.Inner }
+
+                member _.Run(state: CeState<'time, ContinuousTime, Present, Present, 'S, 'V>) = state.Inner
+
+
+
+    /// A computation expression for writing a bristlecone
+    /// model system.
+    /// TODO Not fully functional.
+    let model<[<Measure>] 'time> : Model.ComputationExpression.ModelSystemBuilder<'time> =
+        Model.ComputationExpression.ModelSystemBuilder()
 
 
     /// Terms for designing tests for model systems.
@@ -1613,7 +1561,7 @@ module Language =
         /// A component with its own parameters and an expression generator
         type SubComponent<'a> =
             { Label: string
-              Parameters: CodedMap<Parameter.Pool.AnyParameter>
+              Parameters: CodedMap<Parameter.Pool.ParameterNoUnit>
               Expr: 'a }
 
         type ModelComponent<'a> =
@@ -1631,7 +1579,7 @@ module Language =
 
         let estimateParameter<[<Measure>] 'u, 'a> (p: IncludedParameter<'u>) (comp: SubComponent<'a>) =
             let (ParamIdInner name) = p.ParamId
-            let boxed = Parameter.Pool.boxParam<'u> name.Value p.Parameter
+            let boxed = Parameter.Pool.stripUnit<'u> name.Value p.Parameter
 
             { comp with
                 Parameters = comp.Parameters |> Map.add name boxed }
@@ -1744,8 +1692,8 @@ module Language =
 
         /// <summary>A hypothesis consists of a model system and the names of the
         /// swappable components within it, alongside the name of their current implementation.</summary>
-        type Hypothesis<[<Measure>] 'timeIndex> =
-            | Hypothesis of ModelSystem.ModelSystem<'timeIndex> * list<ComponentName>
+        type Hypothesis<'S, 'V, [<Measure>] 'timeIndex> =
+            | Hypothesis of ModelSystem.ModelSystem<'S, 'V, 'timeIndex> * list<ComponentName>
 
             member private this.Unwrap = let (Hypothesis(m, comps)) = this in m, comps
 
@@ -1761,14 +1709,14 @@ module Language =
         // Start the pipeline: lift the base model into a builder
         let createFromModel
             (baseModel: 'a -> 'rest)
-            : Writer.Writer<'a -> 'rest, ComponentName * CodedMap<Parameter.Pool.AnyParameter>> list =
-            [ Writer.return' (baseModel) ]
+            : Writer.Writer<'a -> 'rest, ComponentName * CodedMap<Parameter.Pool.ParameterNoUnit>> list =
+            [ Writer.return' baseModel ]
 
         ///
         let apply
             (comp: Components.ModelComponent<'a>)
-            (builders: Writer.Writer<'a -> 'rest, ComponentName * CodedMap<Parameter.Pool.AnyParameter>> list)
-            : Writer.Writer<'rest, ComponentName * CodedMap<Parameter.Pool.AnyParameter>> list =
+            (builders: Writer.Writer<'a -> 'rest, ComponentName * CodedMap<Parameter.Pool.ParameterNoUnit>> list)
+            : Writer.Writer<'rest, ComponentName * CodedMap<Parameter.Pool.ParameterNoUnit>> list =
             if comp.Implementations.IsEmpty then
                 failwith "Components must have at least one implementation."
 
@@ -1782,20 +1730,22 @@ module Language =
                       yield Writer.AWriter(f sc.Expr, logs @ [ entry ]) ]
 
         /// Compile: run the writer(s), add parameters into the model builder, and wrap in Hypothesis
-        let compile
+        let compileWith
+            numBackend // TODO Changed API, with no doc.
             (builders:
                 Writer.Writer<
-                    ModelBuilder.ModelBuilder<'mode, 'u>,
-                    ComponentName * CodedMap<Parameter.Pool.AnyParameter>
+                    Model.ModelDescription<'time, 'timeMode, 'S, 'V>,
+                    ComponentName * CodedMap<Parameter.Pool.ParameterNoUnit>
                  > list)
-            : Hypothesis<'u> list =
+            : Hypothesis<'S, 'V, 'u> list =
             builders
             |> List.map (fun (Writer.AWriter(mb, logs)) ->
                 let withParams =
                     logs
                     |> List.collect (snd >> Map.toList)
-                    |> List.fold
-                        (fun mb (name, p) -> mb |> ModelBuilder.add name.Value (ModelBuilder.ParameterFragment p))
-                        mb
+                    |> List.fold (fun mb (name, p) -> mb |> Model.estimateParameter' p name) mb
 
-                Hypothesis(Model.compile withParams, logs |> List.map fst))
+                Hypothesis(Model.compileWith numBackend withParams, logs |> List.map fst))
+
+        let compile builders =
+            compileWith Numerics.Backends.FsDiff.engine builders

@@ -25,7 +25,7 @@ module Parameter =
             match con with
             | Unconstrained -> true
             | PositiveOnly -> x > Units.tagUnit 0.
-            | Bounded(lo, hi) -> x > lo && x < hi
+            | Bounded(lo, hi) -> x >= lo && x <= hi
 
     let create con (bound1: float<'u>) (bound2: float<'u>) =
         if isValid con bound1 && isValid con bound2 then
@@ -67,66 +67,59 @@ module Parameter =
     [<RequireQualifiedAccess>]
     module ParameterTransforms =
 
-        open DiffSharp
-        open Tensors
+        open Bristlecone.Numerics
+        open Bristlecone.Numerics.Typed
 
-        type OptimSpaceTransform<[<Measure>] 'space> =
-            { Forward: TypedTensor<Scalar, 'space> -> TypedTensor<Scalar, ``parameter``>
-              Inverse: TypedTensor<Scalar, ``parameter``> -> TypedTensor<Scalar, 'space> }
+        type OptimSpaceTransform<'S, [<Measure>] 'space> =
+            { Forward: FsScalar<'S, 'space> -> FsScalar<'S, ``parameter``>
+              Inverse: FsScalar<'S, ``parameter``> -> FsScalar<'S, 'space> }
 
         /// Detached/bounded mode: identity mapping regardless of constraint.
-        let scalarTransformOptimSpace: OptimSpaceTransform<``optim-space``> =
-            { Forward =
-                fun (z: TypedTensor<Scalar, ``optim-space``>) -> z.Value |> tryAsScalar<``parameter``> |> Option.get
-              Inverse =
-                fun (x: TypedTensor<Scalar, ``parameter``>) -> x.Value |> tryAsScalar<``optim-space``> |> Option.get }
+        let scalarTransformOptimSpace: OptimSpaceTransform<'S, ``optim-space``> =
+            { Forward = fun (z: FsScalar<'S, ``optim-space``>) -> z |> Scalar.retype
+              Inverse = fun (x: FsScalar<'S, ``parameter``>) -> x |> Scalar.retype }
 
         // Transformed mode: apply constraint transforms
         let scalarTransformOptimSpaceTransformed
+            backend
             (cons: Constraint<parameter>)
-            : OptimSpaceTransform<``optim-space-transformed``> =
+            : OptimSpaceTransform<'S, ``optim-space-transformed``> =
             match cons with
             | Constraint.Unconstrained ->
-                { Forward =
-                    fun (z: TypedTensor<Scalar, ``optim-space-transformed``>) ->
-                        z.Value |> tryAsScalar<``parameter``> |> Option.get
-                  Inverse =
-                    fun (x: TypedTensor<Scalar, ``parameter``>) ->
-                        x.Value |> tryAsScalar<``optim-space-transformed``> |> Option.get }
+                { Forward = fun (z: FsScalar<'S, ``optim-space-transformed``>) -> z |> Scalar.retype
+                  Inverse = fun (x: FsScalar<'S, ``parameter``>) -> x |> Scalar.retype }
             | Constraint.PositiveOnly ->
                 { Forward =
-                    fun (z: TypedTensor<Scalar, ``optim-space-transformed``>) ->
-                        dsharp.exp z.Value |> tryAsScalar<``parameter``> |> Option.get
-                  Inverse =
-                    fun (x: TypedTensor<Scalar, ``parameter``>) ->
-                        dsharp.log x.Value |> tryAsScalar<``optim-space-transformed``> |> Option.get }
+                    fun (z: FsScalar<'S, ``optim-space-transformed``>) ->
+                        z |> Scalar.retype |> Scalar.exp |> Scalar.retype
+                  Inverse = fun (x: FsScalar<'S, ``parameter``>) -> x |> Scalar.log |> Scalar.retype }
             | Constraint.Bounded(low, hi) ->
-                let lowT = Typed.ofScalar low
-                let hiT = Typed.ofScalar hi
-                let one = Typed.ofScalar 1.
+                let lowT = Typed.ofScalar backend low
+                let hiT = Typed.ofScalar backend hi
+                let one = Typed.ofScalar backend 1.
 
                 { Forward =
-                    fun (z: TypedTensor<Scalar, ``optim-space-transformed``>) ->
-                        let sigma = dsharp.sigmoid z.Value |> tryAsScalar<1> |> Option.get
+                    fun (z: FsScalar<'S, ``optim-space-transformed``>) ->
+                        let sigma = Scalar.sigmoid (Scalar.retype z)
                         lowT + (hiT - lowT) * sigma
                   Inverse =
-                    fun (x: TypedTensor<Scalar, ``parameter``>) ->
+                    fun (x: FsScalar<'S, ``parameter``>) ->
                         let sigma = (x - lowT) / (hiT - lowT)
-                        let z = Typed.logScalar (sigma / (one - sigma))
-                        z |> Typed.retype }
+                        let z = Scalar.log (sigma / (one - sigma))
+                        z |> Scalar.retype }
 
 
     [<RequireQualifiedAccess>]
     module Pool =
 
-        open DiffSharp
-        open Tensors
+        open Bristlecone.Numerics
+        open Bristlecone.Numerics.Typed
 
-        type AnyParameter =
+        type ParameterNoUnit =
             private
                 { Name: string
-                  ToTensorRealIO: unit -> Tensor
-                  FromTensorRealIO: Tensor -> AnyParameter
+                  ToReal: unit -> float<parameter>
+                  FromReal: float<parameter> -> ParameterNoUnit
                   GetConstraint: unit -> Constraint<parameter>
                   TryGetReal: unit -> float option
                   TryGetBounds: unit -> (float<parameter> * float<parameter>) option }
@@ -137,19 +130,17 @@ module Parameter =
             | PositiveOnly -> PositiveOnly
             | Bounded(low, hi) -> Bounded(Units.retype low, Units.retype hi)
 
-        let boxParam<[<Measure>] 'u> (name: string) (p: Parameter<'u>) : AnyParameter =
+        let stripUnit<[<Measure>] 'u> (name: string) (p: Parameter<'u>) : ParameterNoUnit =
             let rec make param =
                 { Name = name
-                  ToTensorRealIO =
+                  ToReal =
                     fun () ->
                         match tryGetEstimate param with
-                        | Some r -> Tensors.allocateTensor (float r)
+                        | Some r -> r |> Units.retype
                         | None -> invalidOp $"Parameter '{name}' has no real estimate"
-                  FromTensorRealIO =
+                  FromReal =
                     fun t ->
-                        let x = LanguagePrimitives.FloatWithMeasure<'u>(float t)
-
-                        match setRealValue param x with
+                        match setRealValue param (Units.retype t) with
                         | Ok p' -> make p'
                         | Error m -> invalidOp m
                   GetConstraint = fun () -> let (Parameter(c, _)) = param in retypeConstraint c
@@ -163,7 +154,7 @@ module Parameter =
 
             make p
 
-        type ParameterPool = Pool of CodedMap<AnyParameter>
+        type ParameterPool = Pool of CodedMap<ParameterNoUnit>
 
         let toList (Pool p) = Map.toList p
         let count (Pool p) = p.Count
@@ -186,51 +177,53 @@ module Parameter =
 
         /// Given a real-space parameter vector and an existing pool,
         /// return a new pool with each parameter's estimate set to the corresponding value.
-        let fromRealVector (realVec: TypedTensor<Vector, ``parameter``>) (Pool p: ParameterPool) : ParameterPool =
+        let fromRealVector (realVec: float<``parameter``>[]) (Pool p: ParameterPool) : ParameterPool =
             let updated =
                 p
                 |> Map.toList
                 |> List.mapi (fun i (sc, ap) ->
-                    let value =
-                        realVec.Value.[i] |> float |> LanguagePrimitives.FloatWithMeasure<parameter>
-
-                    let newAp = ap.FromTensorRealIO(Tensors.allocateTensor (float value))
+                    let value = realVec.[i]
+                    let newAp = ap.FromReal value
                     sc, newAp)
                 |> Map.ofList
 
             Pool updated
 
-        let toTensorWithKeysReal (Pool p) : ShortCode.ShortCode[] * TypedTensor<Vector, ``parameter``> =
+        let toVectorWithKeysReal
+            (eng: NumericEngine<'S, 'V, 'M>)
+            (Pool p)
+            : ShortCode.ShortCode[] * FsVector<'S, 'V, ``parameter``> =
             let keys, scalars =
-                p
-                |> Map.toList
-                |> List.map (fun (sc, ap) -> sc, ap.ToTensorRealIO())
-                |> List.unzip
+                p |> Map.toList |> List.map (fun (sc, ap) -> sc, ap.ToReal()) |> List.unzip
 
             let vec =
                 scalars
-                |> dsharp.stack
-                |> tryAsVector<``parameter``>
-                |> Option.defaultWith (fun () -> invalidOp "Pool was not a vector tensor")
+                |> Array.ofList
+                |> Array.map (ofScalar eng.scalarBackend)
+                |> Numerics.Stats.stack1D eng.vectorBackend eng.vectorAccess
 
             keys |> List.toArray, vec
 
+        let toArrayReal (Pool p) =
+            p |> Map.toList |> List.map (fun (sc, ap) -> sc, ap.ToReal())
 
-        type CompiledTransforms<[<Measure>] 'space> =
+
+        type CompiledTransforms<'S, 'V, [<Measure>] 'space> =
             { Keys: ShortCode.ShortCode[]
               IndexByName: Map<string, int>
-              Forward: TypedTensor<Vector, 'space> -> TypedTensor<Vector, ``parameter``>
-              Inverse: TypedTensor<Vector, ``parameter``> -> TypedTensor<Vector, 'space>
-              ScalarTransforms: ParameterTransforms.OptimSpaceTransform<'space>[]
+              Forward: FsVector<'S, 'V, 'space> -> FsVector<'S, 'V, ``parameter``>
+              Inverse: FsVector<'S, 'V, ``parameter``> -> FsVector<'S, 'V, 'space>
+              ScalarTransforms: ParameterTransforms.OptimSpaceTransform<'S, 'space>[]
               IsBounded: bool }
 
         /// Compiles forward and inverse transformations between parameter-space (real units)
         /// and optimisation space.
-        let internal compileTransformsWith<[<Measure>] 'space>
-            (mkScalar: Constraint<parameter> -> ParameterTransforms.OptimSpaceTransform<'space>)
+        let internal compileTransformsWith<'S, 'V, 'M, [<Measure>] 'space>
+            (numEngine: NumericEngine<'S, 'V, 'M>)
+            (mkScalar: Constraint<parameter> -> ParameterTransforms.OptimSpaceTransform<'S, 'space>)
             isBounded
             (Pool p)
-            : CompiledTransforms<'space> =
+            : CompiledTransforms<'S, 'V, 'space> =
 
             let entries = p |> Map.toList
             let keys = entries |> List.map fst |> List.toArray
@@ -241,25 +234,19 @@ module Parameter =
                 |> List.map (fun (_, ap) -> mkScalar (ap.GetConstraint()))
                 |> List.toArray
 
-            let forwardVec (thetaOpt: TypedTensor<Vector, 'space>) =
+            let forwardVec (thetaOpt: FsVector<'S, 'V, 'space>) =
                 trans
                 |> Array.mapi (fun i t ->
-                    let zi = asScalar<'space> thetaOpt.Value.[i]
-                    let xi = t.Forward zi
-                    xi.Value)
-                |> dsharp.stack
-                |> tryAsVector<``parameter``>
-                |> Option.defaultWith (fun () -> invalidOp "Forward produced non-vector")
+                    let zi = Vector.itemAt numEngine.scalarBackend i thetaOpt
+                    t.Forward zi)
+                |> Stats.stack1D numEngine.vectorBackend numEngine.vectorAccess
 
-            let inverseVec (thetaReal: TypedTensor<Vector, ``parameter``>) =
+            let inverseVec (thetaReal: FsVector<'S, 'V, ``parameter``>) =
                 trans
                 |> Array.mapi (fun i t ->
-                    let xi = asScalar<``parameter``> thetaReal.Value.[i]
-                    let zi = t.Inverse xi
-                    zi.Value)
-                |> dsharp.stack
-                |> tryAsVector<'space>
-                |> Option.defaultWith (fun () -> invalidOp "Inverse produced non-vector")
+                    let xi = Vector.itemAt numEngine.scalarBackend i thetaReal
+                    t.Inverse xi)
+                |> Stats.stack1D numEngine.vectorBackend numEngine.vectorAccess
 
             { Keys = keys
               IndexByName = index
@@ -268,32 +255,34 @@ module Parameter =
               ScalarTransforms = trans
               IsBounded = isBounded }
 
-        let internal compileTransformsBounded (pool: ParameterPool) =
-            compileTransformsWith<``optim-space``> (fun _ -> ParameterTransforms.scalarTransformOptimSpace) true pool
+        let internal compileTransformsBounded numEngine (pool: ParameterPool) =
+            compileTransformsWith<'S, 'V, 'M, ``optim-space``>
+                numEngine
+                (fun _ -> ParameterTransforms.scalarTransformOptimSpace)
+                true
+                pool
 
-        let internal compileTransformsTransformed (pool: ParameterPool) =
-            compileTransformsWith<``optim-space-transformed``>
-                ParameterTransforms.scalarTransformOptimSpaceTransformed
+        let internal compileTransformsTransformed numEngine (pool: ParameterPool) =
+            compileTransformsWith<'S, 'V, 'M, ``optim-space-transformed``>
+                numEngine
+                (ParameterTransforms.scalarTransformOptimSpaceTransformed numEngine.scalarBackend)
                 false
                 pool
 
 
-        type OptimiserConfig<[<Measure>] 'space> =
+        type OptimiserConfig<'S, 'V, [<Measure>] 'space> =
             { Domain: (float<'space> * float<'space> * Constraint<'space>)[]
-              Compiled: CompiledTransforms<'space> }
-
-        and AnyOptimiserConfig =
-            | DetachedConfig of OptimiserConfig<``optim-space``>
-            | TransformedConfig of OptimiserConfig<``optim-space-transformed``>
+              Compiled: CompiledTransforms<'S, 'V, 'space> }
 
         /// Transform the units of a constraint from parameter (real) units into
         /// optimisation space units.
-        let internal transformConstraint<[<Measure>] 'space>
-            (inv: TypedTensor<Scalar, parameter> -> TypedTensor<Scalar, 'space>)
+        let internal transformConstraint<'S, [<Measure>] 'space>
+            backend
+            (inv: FsScalar<'S, parameter> -> FsScalar<'S, 'space>)
             (cons: Constraint<parameter>)
             =
             let invF f =
-                Typed.ofScalar f |> inv |> Typed.toFloatScalar
+                Typed.ofScalar backend f |> inv |> Scalar.toFloat
 
             match cons with
             | Unconstrained -> Unconstrained
@@ -302,8 +291,9 @@ module Parameter =
 
         /// Builds a Domain array from the starting bounds in the pool,
         /// mapping them into optimiser space using the per-parameter scalar transforms.
-        let internal buildDomainFromBounds<[<Measure>] 'space>
-            (compiled: CompiledTransforms<'space>)
+        let internal buildDomainFromBounds<'S, 'V, [<Measure>] 'space>
+            backend
+            (compiled: CompiledTransforms<'S, 'V, 'space>)
             (pool: ParameterPool)
             : (float<'space> * float<'space> * Constraint<'space>)[] =
 
@@ -314,12 +304,12 @@ module Parameter =
                 | Some(loReal, hiReal) ->
                     // Convert real-space bounds to optimiser space using scalar transforms
                     let inv = compiled.ScalarTransforms.[i].Inverse
-                    let loOpt = inv (Typed.ofScalar loReal) |> Typed.toFloatScalar
-                    let hiOpt = inv (Typed.ofScalar hiReal) |> Typed.toFloatScalar
+                    let loOpt = inv (Typed.ofScalar backend loReal) |> Scalar.toFloat
+                    let hiOpt = inv (Typed.ofScalar backend hiReal) |> Scalar.toFloat
 
                     let con =
                         if compiled.IsBounded then
-                            ap.GetConstraint() |> transformConstraint inv
+                            ap.GetConstraint() |> transformConstraint backend inv
                         else
                             Unconstrained
 
@@ -332,9 +322,9 @@ module Parameter =
 
         /// Make a configuration for an optimiser that handles
         /// unit transforms to bounded optimisation space.
-        let toOptimiserConfigBounded (pool: ParameterPool) : OptimiserConfig<``optim-space``> =
-            let compiled = compileTransformsBounded pool
-            let domainArray = buildDomainFromBounds compiled pool
+        let toOptimiserConfigBounded numEngine (pool: ParameterPool) : OptimiserConfig<'S, 'V, ``optim-space``> =
+            let compiled = compileTransformsBounded numEngine pool
+            let domainArray = buildDomainFromBounds numEngine.scalarBackend compiled pool
 
             { Domain = domainArray
               Compiled = compiled }
@@ -342,9 +332,12 @@ module Parameter =
         /// Make a configuration for an optimiser that handles
         /// unit transforms to unbounded optimisation space.
         /// Transforms are applied where applicable.
-        let toOptimiserConfigTransformed (pool: ParameterPool) : OptimiserConfig<``optim-space-transformed``> =
-            let compiled = compileTransformsTransformed pool
-            let domainArray = buildDomainFromBounds compiled pool
+        let toOptimiserConfigTransformed
+            numEngine
+            (pool: ParameterPool)
+            : OptimiserConfig<'S, 'V, ``optim-space-transformed``> =
+            let compiled = compileTransformsTransformed numEngine pool
+            let domainArray = buildDomainFromBounds numEngine.scalarBackend compiled pool
 
             { Domain = domainArray
               Compiled = compiled }
@@ -356,13 +349,10 @@ module Parameter =
             |> Map.map (fun _ ap ->
                 match ap.TryGetBounds() with
                 | Some(lo, hi) ->
-                    // Draw uniformly between lo and hi (already float<parameter>)
                     let draw = Statistics.Distributions.ContinuousUniform.draw rnd lo hi ()
-                    // Set the drawn value back into the AnyParameter
-                    ap.FromTensorRealIO(dsharp.scalar (float draw))
-                | None -> failwithf "Parameter '%s' has no bounds to draw from" ap.Name)
+                    ap.FromReal draw
+                | None -> failwithf "Parameter '%s' has no bounds to draw from." ap.Name)
             |> Pool
-
 
         /// Create a Pool where all parameters are fixed at their current estimate.
         /// Lower and upper bounds are both set to the estimate.
@@ -378,7 +368,7 @@ module Parameter =
                                 (LanguagePrimitives.FloatWithMeasure<parameter> est)
                                 (LanguagePrimitives.FloatWithMeasure<parameter> est)
                             |> Option.get
-                            |> boxParam<parameter> ap.Name
+                            |> stripUnit<parameter> ap.Name
 
                         newParam
                     | None -> failwithf "Could not get estimate for parameter '%s'" ap.Name)

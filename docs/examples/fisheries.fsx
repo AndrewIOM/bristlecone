@@ -11,9 +11,9 @@ index: 5
 *)
 
 (*** condition: prepare ***)
-#r "nuget: DiffSharp-cpu, v=1.0.7"
+#r "nuget: FsDiff, 1.0.0-beta2"
 #r "nuget: MathNet.Numerics.FSharp,5.0.0"
-#r "nuget: FSharp.Data,6.6"
+#r "nuget: FSharp.Data,8.2"
 #r "../../src/Bristlecone/bin/Debug/net10.0/Bristlecone.dll"
 #r "nuget: Plotly.NET, 4.2.0"
 
@@ -49,7 +49,7 @@ module Schaefer =
     let It = P q * State B
 
     let sigma = parameter "sigma_v" NoConstraints 0.01 1.0
-    let NLL = ModelLibrary.NegLogLikelihood.LogNormal (Require.measure I) sigma
+    let NLL = ModelLibrary.NegLogLikelihood.LogNormal Numerics.Backends.FsDiff.engine (Require.measure I) sigma
 
     let model =
         Model.discrete<year>
@@ -118,12 +118,12 @@ Next, we create a standard estimation engine with no data conditioning,
 and run a model fit.
 *)
 
-let engine: EstimationEngine.EstimationEngine<DatingMethods.Annual,int<year>,year,1> =
+let engine =
     Bristlecone.mkDiscrete ()
     |> Bristlecone.withTimeConversion DateMode.Conversion.Annual.toYears
     |> Bristlecone.withConditioning Conditioning.NoConditioning
     |> Bristlecone.withOutput (Logging.Console.logger 10<iteration>)
-    |> Bristlecone.withCustomOptimisation (Optimisation.MonteCarlo.``Automatic (Adaptive Diagnostics)``)
+    |> Bristlecone.withCustomOptimisation (Optimisation.MonteCarlo.``Automatic (Adaptive Diagnostics)`` ())
 
 (*** do-not-eval ***)
 let r =

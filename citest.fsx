@@ -1,4 +1,4 @@
-#r "nuget:RProvider,2.1.0"
+#r "nuget:RProvider,3.0.0"
 
 open RProvider
 open RProvider.``base``

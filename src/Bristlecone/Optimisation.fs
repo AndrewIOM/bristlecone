@@ -5,14 +5,33 @@ open Bristlecone.Logging
 open Bristlecone.EstimationEngine
 open Bristlecone.EstimationEngine.Optimisation
 
+/// Setup functions for working with transformed or
+/// detached parameter spaces within optimisation algorithms.
+module OptimSpaces =
+
+    /// Wrap an optimisation routine that expects parameters in their
+    /// original units.
+    let detached (routine: Optimise<``optim-space``>) : Optimisation.Optimiser<``optim-space``, 'S, 'V, 'M> =
+        { Optimise = routine
+          MakeTransformToSpace = Parameter.Pool.toOptimiserConfigBounded }
+
+    /// Wrap an optimisation routine that requires parameters to be
+    /// in a unconstrained (transformed) parameter space.
+    let transformed
+        (routine: Optimise<``optim-space-transformed``>)
+        : Optimisation.Optimiser<``optim-space-transformed``, 'S, 'V, 'M> =
+        { Optimise = routine
+          MakeTransformToSpace = Parameter.Pool.toOptimiserConfigTransformed }
+
+
 /// Functions for combining and orchestrating many optimisers.
 module Optimiser =
 
     /// Returns the most recent solution from an optimisation trace.
-    let tryGetSolution (trace: OptimisationTrace list) =
+    let tryGetSolution (trace: OptimisationTrace<'space> list) =
         trace |> Seq.tryHead |> Option.bind (fun tr -> tr.Results |> Seq.tryHead)
 
-    let tryGetBest (trace: OptimisationTrace list) =
+    let tryGetBest (trace: OptimisationTrace<'space> list) =
         trace
         |> Seq.choose (fun tr ->
             if tr.Results.IsEmpty then
@@ -22,7 +41,7 @@ module Optimiser =
         |> Seq.sortBy fst
         |> Seq.tryHead
 
-    let combine (optim1: Optimise) (optim2: Optimise) =
+    let combine (optim1: Optimise<'space>) (optim2: Optimise<'space>) =
         fun rnd logger endCond domain point objective ->
             let r1 =
                 optim1 rnd logger endCond domain point objective
@@ -40,11 +59,11 @@ module None =
 
     /// An optimisation function that calculates the value of `f` using
     /// the given minimum bound. Use when optimisation of the objective is not required.
-    let none: Optimiser =
-        InDetachedSpace
+    let none () : Optimiser<``optim-space``, 'S, 'V, 'M> =
+        OptimSpaces.detached
         <| fun _ writeOut _ domain _ f ->
             writeOut <| OptimisationPhaseEvent(OptimComponentStarting "None")
-            let point = [| for min, _, _ in domain -> min |] |> Tensors.Typed.ofVector
+            let point = [| for min, _, _ in domain -> min |]
 
             writeOut
             <| DebugEvent("Optimisation", sprintf "Parameters under test are %A" point)
@@ -52,7 +71,7 @@ module None =
             [ { Component = "None"
                 Stage = "None"
                 Replicate = 1
-                Results = [ f point |> Tensors.Typed.toFloatScalar, point ] } ]
+                Results = [ f.Evaluate point, point ] } ]
 
 
 module Initialise =
@@ -62,7 +81,7 @@ module Initialise =
     /// Generate a random point from bounds specified as a `Domain`.
     /// A value for each dimension is drawn from a univariate normal distribution, assuming that
     /// the bounds represent the 99th percentiles of the distribution.
-    let initialise (d: Domain) (rng: System.Random) =
+    let initialise (d: Domain<'space>) (rng: System.Random) =
         [| for min, max, _ in d ->
                let min, max = Units.removeUnitFromFloat min, Units.removeUnitFromFloat max
 
@@ -72,10 +91,9 @@ module Initialise =
                    min
                else
                    (Normal.draw rng (max + (min - max) / 2.) ((min - max) / 6.)) () |]
-        |> Array.map ((*) 1.<``optim-space``>)
-        |> Tensors.Typed.ofVector
+        |> Array.map LanguagePrimitives.FloatWithMeasure<'space>
 
-    let initScales (domain: Domain) =
+    let initScales (domain: Domain<'space>) =
         domain |> Array.map (fun (l, u, _) -> (u - l) / 6.)
 
     /// Assesses if theta is valid based on the provided
@@ -85,26 +103,25 @@ module Initialise =
         |> Seq.map (fun (v, c) ->
             match c with
             | Parameter.Constraint.Unconstrained -> true
-            | Parameter.Constraint.PositiveOnly -> v > 0.<``optim-space``>
+            | Parameter.Constraint.PositiveOnly -> v > LanguagePrimitives.FloatWithMeasure<'space> 0.
             | Parameter.Constraint.Bounded(lo, hi) -> v > lo && v < hi)
         |> Seq.contains false
 
     /// Attempts to generate random theta based on starting bounds
     /// for n tries. If the theta does not meet given constraints, or
     /// `f` evaluates to NaN or an infinity then the algorithm tries again.
-    let rec tryGenerateTheta (f: Objective) domain random n : Result<Point, string> =
+    let rec tryGenerateTheta (f: EvaluateObjective<'space>) domain random n : Result<float<'space>[], string> =
         if n < 0 then
             Error "Could not generate a starting point given the domain"
         else
             let t = initialise domain random
 
-            let isInvalid =
-                isInvalidTheta (Tensors.Typed.toFloatArray t) (domain |> Seq.map (fun (_, _, c) -> c))
+            let isInvalid = isInvalidTheta t (domain |> Seq.map (fun (_, _, c) -> c))
 
             if isInvalid then
                 tryGenerateTheta f domain random (n - 1)
             else
-                let result = f t |> Tensors.Typed.toFloatScalar
+                let result = f.Evaluate t
 
                 if Units.isFinite result then
                     Ok t
@@ -126,8 +143,6 @@ module Initialise =
 module MonteCarlo =
 
     open Bristlecone.Statistics.Distributions
-    open MathNet.Numerics.LinearAlgebra
-    open Bristlecone.Tensors
 
     [<Measure>]
     type ``jump-scale``
@@ -145,7 +160,7 @@ module MonteCarlo =
 
     /// Jump in parameter space while reflecting constraints. Reflects
     /// across any boundaries (rather than across the current value).
-    let constrainJump (initial: float<``optim-space``>) (jump: float<``optim-space``>) (scaleFactor: float) c =
+    let constrainJump (initial: float<'space>) (jump: float<'space>) (scaleFactor: float) c =
         let proposed =
             let prop = initial + jump * scaleFactor
 
@@ -157,8 +172,11 @@ module MonteCarlo =
         match c with
         | Parameter.Constraint.Unconstrained -> proposed
         | Parameter.Constraint.PositiveOnly ->
-            if proposed < 0.<``optim-space``> then
-                reflect proposed (0.<``optim-space``>, Units.retype infinity)
+            if proposed < LanguagePrimitives.FloatWithMeasure<'space> 0. then
+                reflect
+                    proposed
+                    (LanguagePrimitives.FloatWithMeasure<'space> 0.,
+                     LanguagePrimitives.FloatWithMeasure<'space> infinity)
             else
                 proposed
         | Parameter.Constraint.Bounded(lo, hi) -> reflect proposed (lo, hi)
@@ -185,25 +203,25 @@ module MonteCarlo =
         endCondition
         propose
         tune
-        f
-        (theta1: Point)
-        (l1: TypedTensor<Scalar, ``-logL``>)
+        (f: EvaluateObjective<``optim-space``>)
+        (theta1: float<``optim-space``>[])
+        (l1: float<``-logL``>)
         d
         scale
         iteration
-        : Solution list * 'a =
-        if theta1 |> Typed.length = 0 then
+        : Solution<``optim-space``> list * 'a =
+        if theta1 |> Array.length = 0 then
             invalidOp "Not valid theta"
 
         let sc = scale |> tune iteration d
-        let theta2 = theta1 |> propose sc |> Typed.ofVector
+        let theta2 = theta1 |> propose sc
 
-        if (theta2 |> Typed.length) <> (theta1 |> Typed.length) then
+        if (theta2 |> Array.length) <> (theta1 |> Array.length) then
             invalidOp "Theta different length"
 
         let thetaAccepted, lAccepted =
-            let l1' = l1 |> Typed.toFloatScalar
-            let l2' = f theta2 |> Typed.toFloatScalar
+            let l1' = l1
+            let l2' = f.Evaluate theta2
 
             if Units.isFinite l2' then
                 if l2' < l1' then
@@ -228,7 +246,10 @@ module MonteCarlo =
             <| OptimisationEvent
                 { Iteration = iteration
                   Likelihood = lAccepted
-                  Theta = thetaAccepted |> Tensors.Typed.toFloatArray }
+                  Theta = thetaAccepted }
+
+            // writeOut <| GeneralEvent (sprintf "theta1 = %A; l1 = %A; sc = %A" theta1 l1 sc)
+            // System.Console.ReadKey()
 
             metropolisHastings'
                 random
@@ -238,13 +259,15 @@ module MonteCarlo =
                 tune
                 f
                 thetaAccepted
-                (lAccepted |> Typed.ofScalar)
+                lAccepted
                 dNew
                 sc
                 (iteration + 1<iteration>)
 
 
     module TuningMode =
+
+        open MathNet.Numerics.LinearAlgebra
 
         /// Find an appropriate scale factor for a standard deviation and its acceptance rate.
         let tuneScale scale accRate =
@@ -258,7 +281,7 @@ module MonteCarlo =
             | _ -> scale
 
         /// Modifies a scale factor
-        let scaleFactor tuneInterval remainingIterations (history: Solution seq) scale =
+        let scaleFactor tuneInterval remainingIterations (history: Solution<'space> seq) scale =
             if remainingIterations % tuneInterval = 0<iteration> then
                 if (history |> Seq.length) * 1<iteration> >= tuneInterval then
                     let acceptance =
@@ -297,7 +320,7 @@ module MonteCarlo =
             Bristlecone.Statistics.LinearAlgebra.covarianceMatrix n 2.38
 
         /// Generic unit-based covariance-from-bounds
-        let covarianceFromBounds (n: int) (domain: Domain) (random: System.Random) : Matrix<float<``optim-space``^2>> =
+        let covarianceFromBounds (n: int) (domain: Domain<'space>) (random: System.Random) : Matrix<float<'space^2>> =
 
             [| 1..n |]
             |> Array.map (fun _ ->
@@ -306,7 +329,7 @@ module MonteCarlo =
                     // Standard deviation = quarter of the range
                     let stdDev = (high - low) / 4.0
                     // Draw from N(0, stdDev²) with units preserved
-                    Normal.draw random 0.<``optim-space``> stdDev ()))
+                    Normal.draw random (LanguagePrimitives.FloatWithMeasure<'space> 0.) stdDev ()))
             |> samplesToMatrix
             |> Bristlecone.Statistics.LinearAlgebra.computeCovariance
 
@@ -327,14 +350,13 @@ module MonteCarlo =
 
         /// Tune previously observed covariance based on most recent period.
         /// Works directly with the empirical covariance of the chain history.
-        let covariance tuneInterval weighting remaining (history: Solution seq) scale =
+        let covariance tuneInterval weighting remaining (history: Solution<'space> seq) scale =
             if remaining % tuneInterval = 0<iteration> then
                 if (history |> Seq.length) * 1<iteration> >= tuneInterval then
                     let sc =
                         history
                         |> Seq.map snd
                         |> Seq.take (Units.removeUnitFromInt tuneInterval)
-                        |> Seq.map Tensors.Typed.toFloatArray
                         |> matrix
                         |> Bristlecone.Statistics.LinearAlgebra.computeCovariance
                         |> fun recent -> tuneCovariance weighting recent scale
@@ -366,11 +388,11 @@ module MonteCarlo =
             (tunedCov, sc)
 
         /// Tune previously observed covariance based on all time
-        let covarianceAllTime weighting (history: Solution seq) scale =
+        let covarianceAllTime weighting (history: Solution<'space> seq) scale =
             try
                 let sc =
                     history
-                    |> Seq.map (snd >> Tensors.Typed.toFloatArray)
+                    |> Seq.map snd
                     |> matrix
                     |> Bristlecone.Statistics.LinearAlgebra.computeCovariance
                     |> fun recent -> tuneCovariance weighting recent scale
@@ -380,7 +402,7 @@ module MonteCarlo =
             with _ ->
                 scale
 
-        let dualTotalHistory tuneInterval weighting remaining (history: Solution seq) tuningFactors =
+        let dualTotalHistory tuneInterval weighting remaining (history: Solution<'space> seq) tuningFactors =
             let cov, sc = tuningFactors
             let tunedSc = scaleFactor tuneInterval remaining history sc
             let tunedCov = covarianceAllTime weighting history cov
@@ -411,26 +433,29 @@ module MonteCarlo =
     type TuneStep =
         { Method: TuneMethod
           Frequency: int<iteration>
-          EndCondition: EndCondition }
+          EndCondition: EndCondition<``optim-space``> }
 
     module RandomWalk =
 
         /// Covariance is the raw empirical covariance of the chain.
         let proposeJump
-            (sample: Matrix<float<``optim-space``^2>> -> unit -> Vector<float<``optim-space``>>)
-            (domain: Domain)
-            (cov: Matrix<float<``optim-space``^2>>, scale: float)
-            (theta: Point)
+            (sample:
+                MathNet.Numerics.LinearAlgebra.Matrix<float<``optim-space``^2>>
+                    -> unit
+                    -> MathNet.Numerics.LinearAlgebra.Vector<float<``optim-space``>>)
+            (domain: Domain<``optim-space``>)
+            (cov: MathNet.Numerics.LinearAlgebra.Matrix<float<``optim-space``^2>>, scale: float)
+            (theta: float<``optim-space``>[])
             : float<``optim-space``>[] =
 
-            let dim = theta |> Typed.length |> float
+            let dim = theta |> Array.length |> float
             let factor = (2.38 ** 2.0) / dim
             let covScaled = cov.Map(fun v -> v * factor * scale * scale)
 
             sample covScaled ()
-            |> Vector.toArray
+            |> MathNet.Numerics.LinearAlgebra.Vector.toArray
             |> Array.mapi (fun i step -> (step, domain.[i]))
-            |> Array.zip (theta |> Typed.toFloatArray)
+            |> Array.zip theta
             |> Array.map (fun (thetai, (zi, (_, _, con))) -> constrainJump thetai zi scale con)
 
 
@@ -441,17 +466,17 @@ module MonteCarlo =
             (tuningSteps: seq<TuneStep>)
             random
             writeOut
-            (endCondition: EndCondition)
-            (domain: Domain)
-            (f: Objective)
+            (endCondition: EndCondition<``optim-space``>)
+            (domain: Domain<``optim-space``>)
+            (f: EvaluateObjective<``optim-space``>)
             =
             writeOut <| OptimisationPhaseEvent(OptimComponentStarting "Random walk")
             let sample cov = MultivariateNormal.sample cov random
-            let initialSolution = f theta |> Typed.toFloatScalar, theta
+            let initialSolution = f.Evaluate theta, theta
 
             tuningSteps
             |> Seq.fold
-                (fun (s: OptimisationTrace list, sc) tuneStep ->
+                (fun (s: OptimisationTrace<``optim-space``> list, sc) tuneStep ->
                     let phaseName = sprintf "Tuning: %s" (name tuneStep.Method)
                     writeOut <| OptimisationPhaseEvent(PhaseStarting(phaseName, 1))
 
@@ -470,7 +495,7 @@ module MonteCarlo =
                             (toFn tuneStep.Method tuneStep.Frequency)
                             f
                             t
-                            (l |> Typed.ofScalar)
+                            l
                             []
                             sc
                             1<iteration>
@@ -495,7 +520,7 @@ module MonteCarlo =
                         TuningMode.none
                         f
                         t
-                        (l |> Typed.ofScalar)
+                        l
                         []
                         s
                         1<iteration>
@@ -507,7 +532,7 @@ module MonteCarlo =
                 :: trace,
                 s
 
-        let randomWalk (tuningSteps: seq<TuneStep>) : Optimise =
+        let randomWalk (tuningSteps: seq<TuneStep>) : Optimise<``optim-space``> =
             fun random writeOut n domain startPoint f ->
                 let initialCovariance = TuningMode.covarianceFromBounds 10000 domain random
 
@@ -528,14 +553,14 @@ module MonteCarlo =
     /// A Markov Chain Monte Carlo (MCMC) sampling algorithm that randomly 'walks'
     /// through a n-dimensional posterior distribution of the parameter space.
     /// Specify `tuningSteps` to prime the jump size before random walk.
-    let randomWalk (tuningSteps: seq<TuneStep>) : Optimiser =
-        InDetachedSpace <| RandomWalk.randomWalk tuningSteps
+    let randomWalk (tuningSteps: seq<TuneStep>) : Optimiser<``optim-space``, 'S, 'V, 'M> =
+        OptimSpaces.detached <| RandomWalk.randomWalk tuningSteps
 
     /// A Markov Chain Monte Carlo (MCMC) sampling algorithm that continually adjusts the
     /// covariance matrix based on the recently-sampled posterior distribution. Proposed
     /// jumps are therefore tuned to the recent history of accepted jumps.
-    let adaptiveMetropolis weighting period : Optimiser =
-        InDetachedSpace
+    let adaptiveMetropolis weighting period : Optimiser<``optim-space``, 'S, 'V, 'M> =
+        OptimSpaces.detached
         <| fun random writeOut n domain startPoint f ->
             RandomWalk.randomWalk
                 [ { Method = CovarianceWithScale weighting
@@ -567,7 +592,7 @@ module MonteCarlo =
                 (theta: float<``optim-space``>[])
                 (j: int)
                 (lsj: LogSigma)
-                (domain: Domain)
+                (domain: Domain<``optim-space``>)
                 (random: System.Random)
                 : float<``optim-space``>[] =
 
@@ -584,8 +609,7 @@ module MonteCarlo =
 
             /// One MH step updating only coordinate j, returning accepted theta, -logL, and accepted flag.
             let mhStep1D random domain f j lsj (theta, l) =
-                let proposeJump _ t =
-                    propose (t |> Typed.toFloatArray) j lsj domain random
+                let proposeJump _ t = propose t j lsj domain random
 
                 let res, _ =
                     metropolisHastings'
@@ -602,7 +626,7 @@ module MonteCarlo =
                         1<iteration>
 
                 let (lAccepted, thetaAccepted) = res |> List.head
-                let accepted = not (Typed.toFloatArray theta = Typed.toFloatArray thetaAccepted)
+                let accepted = not (theta = thetaAccepted)
                 (thetaAccepted, lAccepted, accepted)
 
             /// One full MWG sweep across all coordinates, cumulatively updating theta.
@@ -617,7 +641,7 @@ module MonteCarlo =
                             accepts |> Array.mapi (fun k a -> if k = j && accepted then a + 1 else a)
 
                         let trace' = (l', theta') :: trace
-                        (theta', l' |> Typed.ofScalar, accepts', trace'))
+                        (theta', l', accepts', trace'))
                     (theta, l, Array.zeroCreate sigmas.Length, [])
 
             /// Run a batch of 'n' sweeps.
@@ -655,16 +679,14 @@ module MonteCarlo =
                 | NotEnoughData
 
             /// Trend check step (non‑adaptive) on the last five batches.
-            let trendCheckStep (fullResults: Solution list) (batchLength: int<iteration>) paramCount =
+            let trendCheckStep (fullResults: Solution<``optim-space``> list) (batchLength: int<iteration>) paramCount =
                 fullResults
                 |> List.chunkBySize (batchLength / 1<iteration>)
                 |> List.mapi (fun i batch ->
                     let paramNumber = i % paramCount
 
                     let meanValues =
-                        batch
-                        |> List.map snd
-                        |> List.averageBy (fun x -> Typed.toFloatValueAt paramNumber x)
+                        batch |> List.map snd |> List.averageBy (fun x -> Array.item paramNumber x)
 
                     paramNumber, meanValues)
                 |> List.groupBy fst // group each parameter together
@@ -724,16 +746,16 @@ module MonteCarlo =
             writeOut
             random
             domain
-            f
-            (results: Solution list)
+            (f: EvaluateObjective<``optim-space``>)
+            (results: Solution<``optim-space``> list)
             (batchLength: int<iteration>)
             (batchNumber: int<batch>)
-            (theta: Point)
+            (theta: float<``optim-space``>[])
             (sigmas: LogSigma[])
             =
 
             // Run one batch of the MWG chain
-            let ltheta = f theta
+            let ltheta = f.Evaluate theta
 
             let theta', l', accepts, batchTrace =
                 Core.runBatchMWG random domain f batchLength sigmas (theta, ltheta)
@@ -743,8 +765,8 @@ module MonteCarlo =
             writeOut
             <| OptimisationEvent
                 { Iteration = List.length fullResults * 1<iteration>
-                  Likelihood = l' |> Typed.toFloatScalar
-                  Theta = theta' |> Typed.toFloatArray }
+                  Likelihood = l'
+                  Theta = theta' }
 
             match isAdaptive with
             | true ->
@@ -774,7 +796,7 @@ module MonteCarlo =
                         tunedSigmas
 
             | false ->
-                let dims = Typed.length theta
+                let dims = Array.length theta
                 let pValues = Core.trendCheckStep fullResults batchLength dims
                 writeOut <| GeneralEvent(sprintf "Linear trend p-values: %A" pValues)
 
@@ -800,11 +822,11 @@ module MonteCarlo =
     /// each parameter according to the per-parameter acceptance rate.
     /// Reference: Bai Y (2009). “An Adaptive Directional Metropolis-within-Gibbs Algorithm.”
     /// Technical Report in Department of Statistics at the University of Toronto.
-    let ``Adaptive-Metropolis-within Gibbs``: Optimiser =
-        InDetachedSpace
+    let ``Adaptive-Metropolis-within Gibbs`` () : Optimiser<``optim-space``, 'S, 'V, 'M> =
+        OptimSpaces.detached
         <| fun random writeOut _ domain startPoint f ->
             let initialTheta = Initialise.getStartPoint f domain random 10000 startPoint
-            let initialSigma = Array.init (Typed.length initialTheta) (fun _ -> 0.)
+            let initialSigma = Array.init (Array.length initialTheta) (fun _ -> 0.)
 
             writeOut
             <| DebugEvent("Optimisation", sprintf "Initial theta is %A" initialTheta)
@@ -829,11 +851,11 @@ module MonteCarlo =
 
     /// A non-adaptive Metropolis-within-gibbs Sampler. Each parameter is updated
     /// individually, unlike the random walk algorithm.
-    let ``Metropolis-within Gibbs``: Optimiser =
-        InDetachedSpace
-        <| fun random writeOut endCon domain startPoint (f: Objective) ->
+    let ``Metropolis-within Gibbs`` () : Optimiser<``optim-space``, 'S, 'V, 'M> =
+        OptimSpaces.detached
+        <| fun random writeOut endCon domain startPoint (f: EvaluateObjective<``optim-space``>) ->
             let initialTheta = Initialise.getStartPoint f domain random 10000 startPoint
-            let initialSigma = Array.init (Typed.length initialTheta) (fun _ -> 0.)
+            let initialSigma = Array.init (Array.length initialTheta) (fun _ -> 0.)
 
             let _, result, _ =
                 MetropolisWithinGibbs.core
@@ -856,13 +878,13 @@ module MonteCarlo =
     /// Implementation similar to that proposed by Yang and Rosenthal: "Automatically Tuned
     /// General-Purpose MCMC via New Adaptive Diagnostics"
     /// Reference: http://citeseerx.ist.psu.edu/viewdoc/download?doi=10.1.1.70.7198&rep=rep1&type=pdf
-    let ``Automatic (Adaptive Diagnostics)``: Optimiser =
-        InDetachedSpace
-        <| fun random writeOut endCon domain startPoint (f: Objective) ->
+    let ``Automatic (Adaptive Diagnostics)`` () : Optimiser<``optim-space``, 'S, 'V, 'M> =
+        OptimSpaces.detached
+        <| fun random writeOut endCon domain startPoint (f: EvaluateObjective<``optim-space``>) ->
             writeOut <| OptimisationPhaseEvent(OptimComponentStarting "Generalised MCMC")
 
             let initialTheta = Initialise.getStartPoint f domain random 10000 startPoint
-            let initialSigma = Array.init (Typed.length initialTheta) (fun _ -> 0.)
+            let initialSigma = Array.init (Array.length initialTheta) (fun _ -> 0.)
 
             let mwg adapt batchSize currentBatch theta sigmas =
                 MetropolisWithinGibbs.core adapt writeOut random domain f [] batchSize currentBatch theta sigmas
@@ -945,10 +967,17 @@ module MonteCarlo =
 
 
         /// Jump based on a proposal function and probability function
-        let tryMove propose probability random (f: Objective) tries (l1, theta1) : Solution option =
+        let tryMove
+            propose
+            probability
+            random
+            (f: EvaluateObjective<``optim-space``>)
+            tries
+            (l1, theta1)
+            : Solution<``optim-space``> option =
             let rec catchNan tries =
                 let theta2 = theta1 |> propose
-                let l2 = f theta2 |> Typed.toFloatScalar
+                let l2 = f.Evaluate theta2
 
                 if Units.isNan l2 then
                     if tries <= 1 then None else catchNan (tries - 1)
@@ -1011,13 +1040,13 @@ module MonteCarlo =
             let tuneStepSizes
                 writeOut
                 (random: System.Random)
-                (domain: Domain)
+                (domain: Domain<``optim-space``>)
                 (draw: float<``optim-space``> -> float -> unit -> float<``optim-space``>)
                 (machine: float -> float<``-logL``> -> float)
-                (f: Objective)
+                (f: EvaluateObjective<``optim-space``>)
                 (initialScale: float<``optim-space``>[])
                 (settings: TuningSettings)
-                (start: float<``-logL``> * Point)
+                (start: Solution<``optim-space``>)
                 =
 
                 let rec tune (p: ParamTuningState<``optim-space``>[]) k history =
@@ -1028,21 +1057,20 @@ module MonteCarlo =
                         p
                         |> Array.mapi (fun i x -> (x, random.NextDouble() < chance || i = parameterToChange))
 
-                    let propose (theta: Point) =
-                        Array.zip3 (theta |> Typed.toFloatArray) scalesToChange domain
+                    let propose (theta: float<``optim-space``>[]) =
+                        Array.zip3 theta scalesToChange domain
                         |> Array.map (fun (x, (pState, shouldChange), (_, _, con)) ->
                             if shouldChange then
                                 constrainJump x (draw pState.Scale 1. ()) 1. con
                             else
                                 x)
-                        |> Typed.ofVector
 
                     match tryMove propose (machine 1.) random f 50000 (List.head history) with
                     | None -> failwith "Could not move in parameter space."
                     | Some(lNew, thetaNew) ->
                         let newScales =
                             scalesToChange
-                            |> Array.zip (thetaNew |> Typed.toFloatArray)
+                            |> Array.zip thetaNew
                             |> Array.map (fun (v, (pState, changed)) ->
                                 let pState = if changed then addToWindow pState v else pState
 
@@ -1097,7 +1125,7 @@ module MonteCarlo =
                             <| OptimisationEvent
                                 { Iteration = k
                                   Likelihood = lNew
-                                  Theta = thetaNew |> Typed.toFloatArray }
+                                  Theta = thetaNew }
 
                             tune newScales (k + 1<iteration>) ((lNew, thetaNew) :: history)
 
@@ -1112,17 +1140,17 @@ module MonteCarlo =
 
             /// An exploration method that perturbs around a point in optimisation-space.
             /// Used for profile likelihood in the Confidence module.
-            let perturb initialScale settings : Optimiser =
-                InDetachedSpace
-                <| fun random writeOut _ domain _ (f: Objective) ->
+            let perturb initialScale settings : Optimiser<``optim-space``, 'S, 'V, 'M> =
+                OptimSpaces.detached
+                <| fun random writeOut _ domain _ (f: EvaluateObjective<``optim-space``>) ->
                     let gaussian (scale: float<``optim-space``>) (t: float) =
                         fun () -> Normal.draw random 0.<``optim-space``> scale ()
 
                     let theta1 = Initialise.tryGenerateTheta f domain random 10000 |> forceOk
-                    let l1 = f theta1
+                    let l1 = f.Evaluate theta1
 
                     let initialScale =
-                        [| 1 .. theta1 |> Typed.length |]
+                        [| 1 .. theta1 |> Array.length |]
                         |> Array.map (fun _ -> initialScale * 1.<``optim-space``>)
 
                     tuneStepSizes
@@ -1134,7 +1162,7 @@ module MonteCarlo =
                         f
                         initialScale
                         settings
-                        (l1 |> Typed.toFloatScalar, theta1)
+                        (l1, theta1)
                     |> fun (_, _, _, r) ->
                         [ { Component = "Perturbation around point"
                             Stage = "None"
@@ -1145,16 +1173,16 @@ module MonteCarlo =
         /// Represents configurable settings of an annealing procedure
         /// that supports (a) heating, followed by (b) annealing.
         type AnnealSettings =
-            { HeatStepLength: EndCondition
+            { HeatStepLength: EndCondition<``optim-space``>
               HeatRamp: float -> float
               TemperatureCeiling: float option
               TemperatureFloor: float option
               BoilingAcceptanceRate: float
               InitialTemperature: float
               Tuning: Tuning.TuningSettings
-              PreTuneEnd: EndCondition
+              PreTuneEnd: EndCondition<``optim-space``>
               StartAtBest: bool
-              AnnealStepEnd: EndCondition }
+              AnnealStepEnd: EndCondition<``optim-space``> }
 
             static member Classical =
                 { HeatStepLength = EndConditions.Profiles.SimulatedAnnealing.heatingStrict
@@ -1185,7 +1213,7 @@ module MonteCarlo =
         let rec markovChain writeOut atEnd propose probability random f temperature initialPoint =
             let propose' = tryMove propose (temperature |> probability) random f 100
 
-            let rec run (point: Solution) d iteration =
+            let rec run (point: Solution<``optim-space``>) d iteration =
                 let newPoint = point |> propose'
 
                 match newPoint with
@@ -1212,7 +1240,7 @@ module MonteCarlo =
                             <| OptimisationEvent
                                 { Iteration = iteration
                                   Likelihood = newPoint |> fst
-                                  Theta = newPoint |> snd |> Typed.toFloatArray }
+                                  Theta = newPoint |> snd }
 
                             run (state |> Seq.head) state (iteration + 1<iteration>)
 
@@ -1222,7 +1250,7 @@ module MonteCarlo =
         /// Each anneal recursion begins from the end of the previous markov chain.
         let rec anneal
             writeOut
-            (saEnd: EndCondition)
+            (saEnd: EndCondition<``optim-space``>)
             (tempFloor: float option)
             cool
             markov
@@ -1284,7 +1312,7 @@ module MonteCarlo =
             endAcceptanceRate
             heatingSchedule
             markov
-            (solution: Solution)
+            (solution: Solution<``optim-space``>)
             history
             temperature
             =
@@ -1356,28 +1384,26 @@ module MonteCarlo =
             random
             writeOut
             domain
-            (f: TypedTensor<Vector, ``optim-space``> -> TypedTensor<Scalar, ``-logL``>)
+            (f: EvaluateObjective<``optim-space``>)
             =
 
             // 1. Initial conditions
             let draw' = jump random
             let theta1 = Initialise.tryGenerateTheta f domain random 10000 |> forceOk
-            let l1 = f theta1
+            let l1 = f.Evaluate theta1
 
             // 2. Chain generator
             let homogenousChain (scales: float<``optim-space``>[]) endCond temperature =
-                let propose (scale: float<``optim-space``>[]) (theta: Point) =
-                    Array.zip3 (theta |> Typed.toFloatArray) scale domain
+                let propose (scale: float<``optim-space``>[]) (theta: float<``optim-space``>[]) =
+                    Array.zip3 theta scale domain
                     |> Array.map (fun (x, sc, (_, _, con)) -> constrainJump x (draw' sc temperature ()) 1. con)
-                    |> Typed.ofVector
 
                 markovChain writeOut endCond (propose scales) machine random f temperature
 
             writeOut
             <| OptimisationPhaseEvent(PhaseStarting("Pre-tune (homogeneous chain)", 1))
 
-            let preTune =
-                homogenousChain initialScale settings.PreTuneEnd 1. (l1 |> Typed.toFloatScalar, theta1)
+            let preTune = homogenousChain initialScale settings.PreTuneEnd 1. (l1, theta1)
 
             // 3. Tune individual step size based on acceptance rate
             let tunedScale, l2, theta2, tuningTrace =
@@ -1445,9 +1471,9 @@ module MonteCarlo =
 
         /// Candidate distribution: Gaussian univariate []
         /// Probability: Boltzmann Machine
-        let classicalSimulatedAnnealing scale tDependentProposal settings : Optimiser =
-            InDetachedSpace
-            <| fun random writeOut endCon domain _ (f: Objective) ->
+        let classicalSimulatedAnnealing scale tDependentProposal settings : Optimiser<``optim-space``, 'S, 'V, 'M> =
+            OptimSpaces.detached
+            <| fun random writeOut endCon domain _ (f: EvaluateObjective<``optim-space``>) ->
                 let initialScale = [| 1 .. domain.Length |] |> Array.map (fun _ -> scale)
 
                 let gaussian rnd (scale: float<``optim-space``>) (t: float) =
@@ -1472,9 +1498,9 @@ module MonteCarlo =
 
         /// Candidate distribution: Cauchy univariate []
         /// Probability: Bottzmann Machine
-        let fastSimulatedAnnealing scale tDependentProposal settings : Optimiser =
-            InDetachedSpace
-            <| fun random writeOut endCon domain _ (f: Objective) ->
+        let fastSimulatedAnnealing scale tDependentProposal settings : Optimiser<``optim-space``, 'S, 'V, 'M> =
+            OptimSpaces.detached
+            <| fun random writeOut endCon domain _ f ->
                 let initialScale = [| 1 .. domain.Length |] |> Array.map (fun _ -> scale)
 
                 let cauchyDraw random scale t =
@@ -1495,7 +1521,7 @@ module MonteCarlo =
                     endCon
                     Machines.boltzmann
                     cauchyDraw
-                    (CoolingSchemes.fastCauchyCoolingSchedule)
+                    CoolingSchemes.fastCauchyCoolingSchedule
                     random
                     writeOut
                     domain
@@ -1507,15 +1533,15 @@ module MonteCarlo =
     /// becomes T = 1. Bristlecone library defaults are used for all settings.
     /// Pass the `EndCondition.Profiles.mcmc` end condition to set the stopping
     /// conditions for the final end.
-    let bristleconeSampler: Optimiser =
+    let bristleconeSampler () : Optimiser<``optim-space``, 'S, 'V, 'M> =
         let settings =
             { SimulatedAnnealing.AnnealSettings.Fast with
                 StartAtBest = true
                 HeatStepLength = EndConditions.Profiles.SimulatedAnnealing.heatingRelaxed
                 TemperatureFloor = Some 1.0 }
 
-        InDetachedSpace
-        <| fun random writeOut endCon domain customStartPoint (f: Objective) ->
+        OptimSpaces.detached
+        <| fun random writeOut endCon domain customStartPoint f ->
             writeOut <| OptimisationPhaseEvent(OptimComponentStarting "Bristlecone sampler")
             let initialScale = Initialise.initScales domain
 
@@ -1553,7 +1579,7 @@ module MonteCarlo =
             { TuneAfterChanges: int
               MaxScaleChange: float
               MinScaleChange: float
-              BurnLength: EndCondition }
+              BurnLength: EndCondition<``optim-space``> }
 
             static member Default =
                 { TuneAfterChanges = 50
@@ -1567,12 +1593,12 @@ module MonteCarlo =
 
         let filzbach'
             (settings: FilzbachSettings)
-            (theta: TypedTensor<Vector, ``optim-space``>)
+            (theta: float<``optim-space``>[])
             (random: System.Random)
             writeOut
-            (sampleEnd: EndCondition)
-            (domain: Domain)
-            (f: Objective)
+            (sampleEnd: EndCondition<``optim-space``>)
+            (domain: Domain<``optim-space``>)
+            (f: EvaluateObjective<``optim-space``>)
             =
 
             writeOut <| OptimisationPhaseEvent(OptimComponentStarting "Filzbach-style MCMC")
@@ -1581,19 +1607,19 @@ module MonteCarlo =
                 Normal.draw random 0.<``optim-space``> sd
 
             let scaleRnd = ContinuousUniform.draw random 0. 1.
-            let paramRnd = DiscreteUniform.draw random 0 (Typed.length theta - 1)
+            let paramRnd = DiscreteUniform.draw random 0 (Array.length theta - 1)
 
             // Initial proposal scales: 1/6 of parameter range
             let initialScale = domain |> Initialise.initScales
 
-            let l1 = f theta
+            let l1 = f.Evaluate theta
 
             let rec step
                 (isBurnIn: bool)
                 (tuningState: ParameterTuning<``optim-space``>[])
-                (endWhen: EndCondition)
-                (current: Solution)
-                (trace: Solution list)
+                (endWhen: EndCondition<``optim-space``>)
+                (current: Solution<``optim-space``>)
+                (trace: Solution<``optim-space``> list)
                 (iteration: int<iteration>)
                 =
 
@@ -1617,14 +1643,13 @@ module MonteCarlo =
                         pickRandom tuningState
 
                 // Propose a new point
-                let propose (theta: TypedTensor<Vector, ``optim-space``>) =
-                    Array.zip3 (Typed.toFloatArray theta) changeMask domain
+                let propose (theta: float<``optim-space``>[]) =
+                    Array.zip3 theta changeMask domain
                     |> Array.map (fun (value, (tune, shouldChange), (_, _, con)) ->
                         if shouldChange then
                             constrainJump value (sample tune.Scale ()) 1. con
                         else
                             value)
-                    |> Typed.ofVector
 
                 // Metropolis step
                 let result =
@@ -1639,7 +1664,7 @@ module MonteCarlo =
                         tuningState
                     else
                         changeMask
-                        |> Array.zip (result.Value |> snd |> Typed.toFloatArray)
+                        |> Array.zip (result.Value |> snd)
                         |> Array.mapi (fun i (newVal, (tune, changed)) ->
                             let newHistory =
                                 if changed then
@@ -1677,7 +1702,7 @@ module MonteCarlo =
                     <| OptimisationEvent
                         { Iteration = iteration
                           Likelihood = fst result.Value
-                          Theta = snd result.Value |> Typed.toFloatArray }
+                          Theta = snd result.Value }
 
                     step isBurnIn newTuningState endWhen result.Value newTrace (iteration + 1<iteration>)
 
@@ -1689,7 +1714,7 @@ module MonteCarlo =
                     true
                     (initialScale |> Array.map (fun s -> { Scale = s; History = [||] }))
                     settings.BurnLength
-                    (l1 |> Typed.toFloatScalar, theta)
+                    (l1, theta)
                     []
                     1<iteration>
 
@@ -1716,9 +1741,9 @@ module MonteCarlo =
 
         /// A Monte Carlo Markov Chain sampler based on the 'Filzbach' algorithm from
         /// Microsoft Research Cambridge.
-        let filzbach settings : Optimiser =
-            InDetachedSpace
-            <| fun random writeOut endCon domain startPoint (f: Objective) ->
+        let filzbach settings : Optimiser<``optim-space``, 'S, 'V, 'M> =
+            OptimSpaces.detached
+            <| fun random writeOut endCon domain startPoint f ->
                 let theta = Initialise.getStartPoint f domain random 1000 startPoint
                 writeOut <| DebugEvent("Optimisation", sprintf "Initial theta is %A" theta)
                 filzbach' settings theta random writeOut endCon domain f
@@ -1733,7 +1758,7 @@ module Amoeba =
 
         type Amoeba =
             { Dim: int
-              Solutions: Solution[] }
+              Solutions: Solution<``optim-space-transformed``>[] }
 
             /// If well-formed, size should equal Dim + 1.
             member this.Vertices = this.Solutions.Length
@@ -1754,49 +1779,57 @@ module Amoeba =
               Gamma = 2.
               Rho = 0.5 }
 
-        type SettingsT =
-            { Alpha: Tensors.TypedTensor<Tensors.Scalar, 1>
-              Sigma: Tensors.TypedTensor<Tensors.Scalar, 1>
-              Gamma: Tensors.TypedTensor<Tensors.Scalar, 1>
-              Rho: Tensors.TypedTensor<Tensors.Scalar, 1> }
-
-        let asTensorSettings (s: Settings) =
-            { Alpha = Tensors.Typed.ofScalar s.Alpha
-              Sigma = Tensors.Typed.ofScalar s.Sigma
-              Gamma = Tensors.Typed.ofScalar s.Gamma
-              Rho = Tensors.Typed.ofScalar s.Rho }
-
-        let replace (a: Amoeba) (s: Solution) =
+        let replace (a: Amoeba) (s: Solution<``optim-space-transformed``>) =
             { a with
                 Solutions = a.Solutions |> Array.updateAt (a.Vertices - 1) s |> Array.sortBy fst }
 
-        let private one = Tensors.Typed.ofScalar 1.
-
         let centroid (a: Amoeba) =
             let pts = a.Solutions.[0 .. a.Vertices - 2] |> Array.map snd
-            let sum = pts |> Array.reduce (+)
-            sum * (one / Tensors.Typed.ofScalar (float (a.Vertices - 1)))
+            let sum = pts |> Array.reduce (Array.map2 (+))
+            sum |> Array.map (fun x -> x * (1. / float (a.Vertices - 1)))
 
-        let reflect (c: Point) (w: Point) (s: SettingsT) = c + (c - w) * s.Alpha
+        let reflect
+            (c: OptimPoint<``optim-space-transformed``>)
+            (w: OptimPoint<``optim-space-transformed``>)
+            (s: Settings)
+            =
+            let diff = Array.map2 (-) c w
+            let scaledDiff = diff |> Array.map (fun x -> x * s.Alpha)
+            Array.map2 (+) c scaledDiff
 
-        let expand (c: Point) (r: Point) (s: SettingsT) = c + (r - c) * s.Gamma
+        let expand
+            (c: OptimPoint<``optim-space-transformed``>)
+            (r: OptimPoint<``optim-space-transformed``>)
+            (s: Settings)
+            =
+            let diff = Array.map2 (-) r c
+            let scaledDiff = diff |> Array.map (fun x -> x * s.Gamma)
+            Array.map2 (+) c scaledDiff
 
-        let contract (c: Point) (w: Point) (s: SettingsT) = c + (w - c) * s.Rho
+        let contract
+            (c: OptimPoint<``optim-space-transformed``>)
+            (w: OptimPoint<``optim-space-transformed``>)
+            (s: Settings)
+            =
+            let diff = Array.map2 (-) w c
+            let scaledDiff = diff |> Array.map (fun x -> x * s.Rho)
+            Array.map2 (+) c scaledDiff
 
-        let shrinkTowardsBest (best: Point) (x: Point) (s: SettingsT) = best + (x - best) * s.Sigma
+        let shrinkTowardsBest
+            (best: OptimPoint<``optim-space-transformed``>)
+            (x: OptimPoint<``optim-space-transformed``>)
+            (s: Settings)
+            =
+            let diff = Array.map2 (-) x best
+            let scaledDiff = diff |> Array.map (fun x -> x * s.Sigma)
+            Array.map2 (+) best scaledDiff
 
-        let toFloatLogL (l, p) =
-            let l = Tensors.Typed.toFloatScalar l
+        let evaluate (f: EvaluateObjective<``optim-space-transformed``>) (x: OptimPoint<``optim-space-transformed``>) =
+            f.Evaluate x, x
 
-            if Units.isFinite l then
-                l, p
-            else
-                System.Double.MaxValue * 1.<``-logL``>, p
+        let valueOf (s: Solution<``optim-space-transformed``>) = fst s
 
-        let evaluate (f: Objective) (x: Point) = (f x, x) |> toFloatLogL
-        let valueOf (s: Solution) = fst s
-
-        let shrink (a: Amoeba) (f: Objective) s =
+        let shrink (a: Amoeba) (f: EvaluateObjective<``optim-space-transformed``>) s =
             let best = snd a.Best
 
             { a with
@@ -1807,7 +1840,7 @@ module Amoeba =
                     |> Array.map (evaluate f)
                     |> Array.append [| a.Best |] }
 
-        let update (a: Amoeba) (f: Objective) (s: SettingsT) =
+        let update (a: Amoeba) (f: EvaluateObjective<``optim-space-transformed``>) (s: Settings) =
             let c = centroid a
 
             let rv, r = reflect c (snd a.Worst) s |> evaluate f
@@ -1829,8 +1862,6 @@ module Amoeba =
             let dim = Array.length domain
             let nVertices = dim + 1
 
-            let settings = asTensorSettings settings
-
             if Option.isSome startPoint then
                 writeOut
                 <| WarningEvent "A fixed start point was set, but this Nelder-Mead implementation does not support one."
@@ -1846,14 +1877,14 @@ module Amoeba =
 
             let amoeba = { Dim = dim; Solutions = start }
 
-            let rec search i (trace: Solution list) atEnd (a: Amoeba) =
+            let rec search i (trace: Solution<``optim-space-transformed``> list) atEnd (a: Amoeba) =
                 if atEnd trace i = Continue then
                     if trace.Length > 0 then
                         writeOut
                         <| OptimisationEvent
                             { Iteration = i
                               Likelihood = trace |> Seq.head |> fst
-                              Theta = trace |> Seq.head |> snd |> Tensors.Typed.toFloatArray }
+                              Theta = trace |> Seq.head |> snd |> Array.map Units.retype }
 
                     search (i + 1<iteration>) (a.Best :: trace) atEnd (update a f settings)
                 else
@@ -1869,9 +1900,9 @@ module Amoeba =
             level
             endCondition
             numberOfAmoeba
-            (paramBounds: Domain)
+            (paramBounds: Domain<``optim-space-transformed``>)
             startPoint
-            (f: Objective)
+            (f: EvaluateObjective<``optim-space-transformed``>)
             oldLevels
             =
 
@@ -1910,24 +1941,15 @@ module Amoeba =
             let dims = Array.length paramBounds
             let boundsList = ranked |> Array.map snd
 
-            let getBounds (dim: int) (points: Point array) =
-                let max =
-                    points
-                    |> Array.maxBy (fun p -> p |> Tensors.Typed.itemAt dim |> Tensors.Typed.toFloatScalar)
+            let getBounds (dim: int) (points: OptimPoint<``optim-space-transformed``> array) =
+                let max = points |> Array.maxBy (fun p -> p |> Array.item dim)
 
-                let min =
-                    points
-                    |> Array.minBy (fun p -> p |> Tensors.Typed.itemAt dim |> Tensors.Typed.toFloatScalar)
+                let min = points |> Array.minBy (fun p -> p |> Array.item dim)
 
                 logger
-                <| DebugEvent(
-                    "Optimisation",
-                    sprintf "Min %A Max %A" (min |> Tensors.Typed.itemAt dim) (max |> Tensors.Typed.itemAt dim)
-                )
+                <| DebugEvent("Optimisation", sprintf "Min %A Max %A" (min |> Array.item dim) (max |> Array.item dim))
 
-                min |> Tensors.Typed.itemAt dim |> Tensors.Typed.toFloatScalar,
-                max |> Tensors.Typed.itemAt dim |> Tensors.Typed.toFloatScalar,
-                Parameter.Constraint.Unconstrained
+                min |> Array.item dim, max |> Array.item dim, Parameter.Constraint.Unconstrained
 
             let bounds =
                 [| 0 .. dims - 1 |] |> Array.map (fun dim -> boundsList |> getBounds dim)
@@ -1935,7 +1957,7 @@ module Amoeba =
             let boundWidth = bounds |> Array.sumBy (fun (l, h, _) -> h - l)
             logger <| DebugEvent("Optimisation", sprintf "Bound width: %f" boundWidth)
 
-            if level > 1 && boundWidth > 0.01<``optim-space``> then
+            if level > 1 && boundWidth > 0.01<``optim-space-transformed``> then
                 swarm
                     settings
                     rng
@@ -1952,8 +1974,8 @@ module Amoeba =
 
 
     /// Optimise an objective function using a single downhill Nelder Mead simplex.
-    let single settings : Optimiser =
-        InTransformedSpace
+    let single settings : Optimiser<``optim-space-transformed``, 'S, 'V, 'M> =
+        OptimSpaces.transformed
         <| fun random writeOut endCon domain startPoint f ->
             let result = Solver.solve settings random writeOut endCon domain startPoint f
 
@@ -1965,7 +1987,7 @@ module Amoeba =
     /// Optimisation heuristic that creates a swarm of amoeba (Nelder-Mead) solvers.
     /// The swarm proceeds for `numberOfLevels` levels, constraining the starting bounds
     /// at each level to the 80th percentile of the current set of best likelihoods.
-    let swarm levels amoebaAtLevel settings : Optimiser =
-        InTransformedSpace
+    let swarm levels amoebaAtLevel settings : Optimiser<``optim-space-transformed``, 'S, 'V, 'M> =
+        OptimSpaces.transformed
         <| fun rng logger endAt domain startPoint f ->
             Solver.swarm settings rng logger levels endAt amoebaAtLevel domain startPoint f []

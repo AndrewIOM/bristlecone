@@ -141,7 +141,7 @@ module Test =
 
     /// Ensures settings are valid for a test, by ensuring that
     /// start values have been set for each equation.
-    let isValidSettings (model: ModelSystem.ModelSystem<'modelTimeUnit>) testSettings =
+    let isValidSettings (model: ModelSystem.ModelSystem<'S, 'V, 'modelTimeUnit>) testSettings =
         let equationKeys =
             match model.Equations with
             | DifferenceEqs eqs -> eqs |> Map.toList |> List.map fst
@@ -160,19 +160,21 @@ module Test =
 
     module Compute =
 
+        open Bristlecone.Numerics.Typed
+
         let stateNames eqs =
             match eqs with
             | DifferenceEqs e -> Map.keys e
             | DifferentialEqs e -> Map.keys e
 
 
-        let tryMakeDummySeries<[<Measure>] 'state, 'T, 'yearType, [<Measure>] 'timeunit, 'timespan when 'T: comparison>
-            (startDate: 'T)
+        let tryMakeDummySeries<[<Measure>] 'state, 'date, 'yearType, [<Measure>] 'timeunit, 'timespan, 'S
+            when 'date: comparison>
+            (startDate: 'date)
             (resolution: Resolution.FixedTemporalResolution<'timespan>)
             (length: int)
-            (eqs: ModelForm<'timeunit>)
-            (dateMode: DateMode.DateMode<'T, 'yearType, 'timespan>)
-            (t1: CodedMap<Tensors.TypedTensor<Tensors.Scalar, 'state>>)
+            (dateMode: DateMode.DateMode<'date, 'yearType, 'timespan>)
+            (t1: CodedMap<FsScalar<'S, 'state>>)
             =
 
             let mkTimeSeries (t1: float<'state> option) =
@@ -188,7 +190,7 @@ module Test =
 
             t1.Keys
             |> Seq.map (fun s ->
-                let t1 = t1 |> Map.tryFind s |> Option.map Tensors.Typed.toFloatScalar
+                let t1 = t1 |> Map.tryFind s |> Option.map Scalar.toFloat
                 s, mkTimeSeries t1)
             |> Map.ofSeq
             |> TimeFrame.tryCreate
@@ -196,9 +198,9 @@ module Test =
         /// Generate time-series for a given engine and model, and
         /// for a particular point in optim-space.
         let tryGenerateData'
-            engine
-            (model: ModelSystem<'modelTimeUnit>)
-            (testSettings: TestSettings<'T, 'date, 'timeunit, 'timespan>)
+            (engine: EstimationEngine.EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'space>)
+            (model: ModelSystem<'S, 'V, 'modelTimeUnit>)
+            (testSettings: TestSettings<'state, 'date, 'timeunit, 'timespan>)
             rnd
             thetaPool
             =
@@ -213,7 +215,11 @@ module Test =
 
             let t1 =
                 testSettings.StartValues
-                |> Map.map (fun _ v -> v |> Units.removeUnitFromFloat |> (*) 1.<state> |> Tensors.Typed.ofScalar)
+                |> Map.map (fun _ v ->
+                    v
+                    |> Units.removeUnitFromFloat
+                    |> (*) 1.<state>
+                    |> ofScalar engine.Backend.scalarBackend)
 
             // Setup dummy timeline for solver (all values = nan, except t1 = custom t1).
             // Observed series are defined as those with a start value set (t1).
@@ -222,13 +228,13 @@ module Test =
                     testSettings.StartDate
                     testSettings.Resolution
                     testSettings.TimeSeriesLength
-                    model.Equations
                     testSettings.DateMode
                     t1
                 |> Option.get
 
             let conditioned =
                 Solver.Conditioning.resolve
+                    (ofScalar engine.Backend.scalarBackend)
                     engine.Conditioning
                     fakeObservedSeries
                     envSeries
@@ -240,6 +246,7 @@ module Test =
             // Configure solver
             let solver =
                 Solver.SolverCompiler.compile
+                    engine.Backend
                     ignore
                     engine.ToModelTime
                     model.Equations
@@ -253,15 +260,24 @@ module Test =
                     (fun _ -> Solver.Exact)
 
             // Get real-space vector from pool
-            let _, thetaReal = Parameter.Pool.toTensorWithKeysReal thetaPool
+            let _, thetaReal = Parameter.Pool.toArrayReal thetaPool |> List.unzip
 
             // Predict series
             let timeline = conditioned.ObservedForPairing |> TimeFrame.dates |> List.toArray
 
+            let constants = Scalar.constants engine.Backend
+            let invalidValue: FsScalar<'S, state> = constants.invalid |> Scalar.retype
+
             let predicted =
-                Objective.predict solver model.Measures thetaReal
+                Objective.predict
+                    invalidValue
+                    solver
+                    model.Measures
+                    (thetaReal
+                     |> Array.ofList
+                     |> ofVector engine.Backend.vectorBackend engine.Backend.vectorAccess)
                 |> Map.map (fun _ v ->
-                    Tensors.Typed.toFloatArray v
+                    Vector.toArrayFloat engine.Backend.scalarBackend v
                     |> Array.map (Units.removeUnitFromFloat >> LanguagePrimitives.FloatWithMeasure<'T>)
                     |> Array.zip timeline
                     |> Array.map (fun (a, b) -> b, a)
@@ -271,13 +287,13 @@ module Test =
             let noisy = testSettings.ObservationErrorFn rnd thetaPool predicted
             noisy
 
-
         /// Generate data and check that it complies with the
         /// given ruleset.
         let rec tryGenerateData
-            (engine: EstimationEngine.EstimationEngine<'date, 'timespan, 'modelTimeUnit, 'state>)
+            (engine:
+                EstimationEngine.EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'optimSpace>)
             (settings: TestSettings<'state, 'date, 'timeunit, 'timespan>)
-            (model: ModelSystem.ModelSystem<'modelTimeUnit>)
+            (model: ModelSystem.ModelSystem<'S, 'V, 'modelTimeUnit>)
             attempts
             =
             let randomPool = Parameter.Pool.drawRandom engine.Random model.Parameters

@@ -7,6 +7,12 @@ open Bristlecone
 open Bristlecone.Language
 open FsCheck
 
+// Use DiffSharp backend for all tests
+let defaultNumEngine = Numerics.Backends.FsDiff.engine
+let defaultOfVector v = Numerics.Typed.ofVector defaultNumEngine.vectorBackend defaultNumEngine.vectorAccess v
+let defaultOfScalar v = Numerics.Typed.ofScalar defaultNumEngine.scalarBackend v
+
+
 // Helpers
 let floatEqualTol tol actual exp message =
     Expect.floatClose tol (Units.removeUnitFromFloat actual) (Units.removeUnitFromFloat exp) message
@@ -58,7 +64,7 @@ type BristleconeTypesGen() =
     static member EquationList = Arb.generate<ShortCode.ShortCode> |> genTuple<ShortCode.ShortCode,ModelExpression<testModelUnit>> |> Arb.fromGen
 
     static member MeasureList =
-        Arb.generate<ShortCode.ShortCode> |> genTuple<ShortCode.ShortCode,ModelSystem.Measurement<ModelSystem.state>> |> Arb.fromGen
+        Arb.generate<ShortCode.ShortCode> |> genTuple<ShortCode.ShortCode,ModelSystem.Measurement<'S,'V,ModelSystem.state>> |> Arb.fromGen
 
     static member Pool =
         gen {
@@ -72,7 +78,7 @@ type BristleconeTypesGen() =
                 |> List.map (fun (c, b1, b2) ->
                     c,
                     match Parameter.create NoConstraints b1.Get b2.Get with
-                    | Some (p: Parameter.Parameter<1>) -> Parameter.Pool.boxParam<1> c.Value p
+                    | Some (p: Parameter.Parameter<1>) -> Parameter.Pool.stripUnit<1> c.Value p
                     | None -> failwithf "The bounds %f - %f cannot be used to estimate a parameter. See docs." b1.Get b2.Get
                 )
                 |> Parameter.Pool.fromList
