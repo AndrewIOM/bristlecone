@@ -9,7 +9,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       id-token: write
-      contents: read
+      contents: write
     timeout-minutes: 30
     strategy:
       fail-fast: false
