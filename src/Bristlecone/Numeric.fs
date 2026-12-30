@@ -180,13 +180,15 @@ module Typed =
               Access = v.Access }
 
         static member (/)(v: FsVector<'S, 'V, 'u>, s: FsScalar<'S, 'v>) : FsVector<'S, 'V, 'u / 'v> =
-            { Inner = v.Backend.scaleVS v.Inner s.Inner
+            let inv = v.Backend.atomic.divS v.Backend.atomic.constants.one s.Inner
+            { Inner = v.Backend.scaleVS v.Inner inv
               Backend = v.Backend
               Access = v.Access }
 
         // Vector–float exponent
         static member ( ** )(v: FsVector<'S, 'V, 'u>, p: float) : FsVector<'S, 'V, 1> =
-            { Inner = v.Backend.mul v.Inner (v.Backend.ofScalar (v.Backend.atomic.fromFloatS p))
+            let powVec = v.Backend.promote (v.Backend.atomic.fromFloatS p) (v.Backend.length v.Inner)
+            { Inner = v.Backend.pow v.Inner powVec
               Backend = v.Backend
               Access = v.Access }
 
