@@ -1021,7 +1021,29 @@ module Language =
                 | Logarithm e
                 | Exponential e
                 | Label(_, e) -> do! requirements e
-                | _ -> return ()
+                | Conditional(cond, ifTrue, ifFalse) ->
+                    do! requirements cond
+                    do! requirements ifTrue
+                    do! requirements ifFalse
+                | GreaterThan(l,r)
+                | LessThan(l,r)
+                | EqualTo(l,r) ->
+                    do! requirements l
+                    do! requirements r
+                | IsFinite x -> do! requirements x
+                | Inverse(expr, symbol, targetValue, lo, hi) ->
+                    do! requirements expr
+                    do! requirements targetValue
+                    do! requirements lo
+                    do! requirements hi
+                | This
+                | Time
+                | State _
+                | StateAt _
+                | Constant _
+                | Sqrt _
+                | Symbol _
+                | Invalid -> ()
             }
 
     /// Scaffolds a `ModelSystem` for fitting with Bristlecone.
