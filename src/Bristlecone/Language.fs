@@ -406,36 +406,42 @@ module Language =
             (symbols: Map<string, Var>)
             (BE bexpr: BoolExpression)
             : Expr<Bitmask<'C>> =
+
+            let gtOp (b: NumericBackend<'S, 'C>) x y = b.gt x y |> Bitmask
+            let ltOp (b: NumericBackend<'S, 'C>) x y = b.lt x y |> Bitmask
+            let eqOp (b: NumericBackend<'S, 'C>) x y = b.eq x y |> Bitmask
+            let isInfOp (b: NumericBackend<'S, 'C>) x = b.isInf x |> Bitmask
+
             match bexpr with
             | GreaterThan(l, r) ->
                 let l, r = buildQuotation (ME l), buildQuotation (ME r)
-                <@ backend.gt %l %r |> Bitmask @>
+                <@ gtOp backend %l %r @>
             | LessThan(l, r) ->
                 let l, r = buildQuotation (ME l), buildQuotation (ME r)
-                <@ backend.lt %l %r |> Bitmask @>
+                <@ ltOp backend %l %r @>
             | EqualTo(l, r) ->
                 let l, r = buildQuotation (ME l), buildQuotation (ME r)
-                <@ backend.eq %l %r |> Bitmask @>
+                <@ eqOp backend %l %r @>
             | IsFinite ex ->
                 let ex = buildQuotation (ME ex)
-                <@ backend.isInf %ex |> Bitmask @> // TODO Also is nan
+                <@ isInfOp backend %ex @> // TODO Also is nan
             // ops.isFinite (buildQuotation (ME ex))
             | _ -> failwith "Unexpected boolean form"
 
         /// Different branching techniques for AD-based computation.
         module internal Branching =
 
+            let private blendOp (b: NumericBackend<'S, 'C>) (Bitmask mask) t f =
+                let len = b.length t
+                let oneVec = b.promote b.atomic.constants.one len
+                let invMask = b.sub oneVec mask
+                b.add (b.mul mask t) (b.mul invMask f)
+                
             /// Blends the true and false cases for AD-safe operation, but eagerly
             /// evaluates both sides. If a NaN is present, it will contaminate the
             /// whole operation despite being in the unused case.
             let blendConditional (backend: NumericBackend<'S, 'C>) (c: Expr<Bitmask<'C>>) t f =
-                <@
-                    let (Bitmask mask) = %c
-                    let batchLength = backend.length (%t)
-                    let oneVec = backend.promote backend.atomic.constants.one batchLength
-                    let invMask = backend.sub oneVec mask
-                    backend.add (backend.mul mask %t) (backend.mul invMask %f)
-                @>
+                <@ blendOp backend %c %t %f @>
 
             /// For situations where we don't need gradients, use F# control flow.
             /// Only works for simple scalar cases.
@@ -458,32 +464,31 @@ module Language =
               TimeVal: Expr<'S>
               ThisVal: Expr<'S> }
 
-        let private listSum backend (xs: Expr<'S> list) : Expr<'S> =
+        let private listSum (backend: NumericBackend<'S,'C>) (xs: Expr<'C> list) : Expr<'C> =
+            let addOp (b: NumericBackend<'S, 'C>) x y = b.add x y
             match xs with
             | [] -> failwith "Cannot add an empty list"
-            | x :: rest -> rest |> List.fold (fun acc e -> <@ backend.add %acc %e @>) x
+            | x :: rest -> rest |> List.fold (fun acc e -> <@ addOp backend %acc %e @>) x
 
-        let private listProduct backend (xs: Expr<'S> list) : Expr<'S> =
+        let private listProduct (backend: NumericBackend<'S,'C>) (xs: Expr<'C> list) : Expr<'C> =
+            let mulOp (b: NumericBackend<'S, 'C>) x y = b.mul x y
             match xs with
             | [] -> failwith "Cannot multiply an empty list"
-            | x :: rest -> rest |> List.fold (fun acc e -> <@ backend.mul %acc %e @>) x
+            | x :: rest -> rest |> List.fold (fun acc e -> <@ mulOp backend %acc %e @>) x
 
-        let inverseFn
-            (backend: NumericBackend<'S, 'C>)
-            (fLambda: Expr<'C -> 'C>)
-            (targetExpr: Expr<'C>)
-            (loExpr: Expr<'C>)
-            (hiExpr: Expr<'C>)
-            (tolExpr: 'C)
-            (maxIter: int)
-            : Expr<'C> =
-            <@ Statistics.RootFinding.bisect backend %fLambda %targetExpr %loExpr %hiExpr tolExpr maxIter @>
 
-        /// Reflection occurs if a backend function is used directly in the
-        /// quotation bulder below. This is an applier to avoid reflection,
-        /// if the fn is defined outside of the
-        let apply2 (fnExpr: Expr<'a -> 'b -> 'c>) (a: Expr<'a>) (b: Expr<'b>) : Expr<'c> =
-            Expr.Application(Expr.Application(fnExpr, a), b) |> Expr.Cast<'c>
+        type InverseSolver<'S, 'C, [<Measure>] 'u> =
+            { Solve:
+                (ModelExpression<'u> -> bool) -> // shouldCache
+                bool ->                          // requiresGradients
+                OpsContext<'S, 'u> ->            // scalar leaf context
+                int ->                           // outer batchLength
+                ModelExpression<'u> ->           // fn (e.g. shrubVolume)
+                string ->                        // targetSymbol
+                Expr<'C> ->                      // targetVal
+                Expr<'C> ->                      // lo
+                Expr<'C> ->                      // hi
+                Expr<'C> }
 
         /// Compiles a model expression into a quoted function, which
         /// runs on the dimensions of the container type 'C. For example,
@@ -493,21 +498,30 @@ module Language =
             (shouldCache: ModelExpression<'u> -> bool)
             (cache: Caching.QuotationCache<'C, 'u>)
             (backend: NumericBackend<'S, 'C>)
-            inverseFn
+            (inverseSolver: InverseSolver<'S,'C,'u>)
             requiresGradients
             (context: OpsContext<'S, 'u>)
             (symbols: Map<string, Var>)
             batchLength
             (expr: ModelExpression<'u>)
             : Expr<'C> =
+
+            // declare these to avoid CreateDelegate:
+            let promoteOp (b: NumericBackend<'S, 'C>) s n = b.promote s n
+            let subOp (b: NumericBackend<'S, 'C>) x y = b.sub x y
+            let mulOp (b: NumericBackend<'S, 'C>) x y = b.mul x y
+            let divOp (b: NumericBackend<'S, 'C>) x y = b.div x y
+            let sqrtOp (b: NumericBackend<'S, 'C>) x = b.sqrt x
+            let powOp (b: NumericBackend<'S, 'C>) x y = b.pow x y
+            let logOp (b: NumericBackend<'S, 'C>) x = b.log x
+            let expOp (b: NumericBackend<'S, 'C>) x = b.exp x
+            let floorOp (b: NumericBackend<'S, 'C>) x = b.floor x
+
             let build: ModelExpression<'u> -> Expr<'C> =
-                buildQuotationCore shouldCache cache backend inverseFn requiresGradients context symbols batchLength
+                buildQuotationCore shouldCache cache backend inverseSolver requiresGradients context symbols batchLength
 
             let withCache expr mk = Caching.apply cache shouldCache expr mk
-
-            let promoteExpr = <@ backend.promote @>
-            let batchExpr = <@ batchLength @>
-            let promote (scalarExpr: Expr<'S>) : Expr<'C> = apply2 promoteExpr scalarExpr batchExpr
+            let promote (scalarExpr: Expr<'S>) : Expr<'C> = <@ promoteOp backend %scalarExpr batchLength @>
 
             match expr with
             | ME(Constant n) ->
@@ -530,24 +544,24 @@ module Language =
                 withCache expr (fun () -> xs |> List.map (fun x -> build (ME x)) |> listProduct backend)
 
             | ME(Subtract(l, r)) ->
-                withCache expr (fun () -> (build (ME l), build (ME r)) |> fun (l, r) -> <@ backend.sub %l %r @>)
+                withCache expr (fun () -> (build (ME l), build (ME r)) |> fun (l, r) -> <@ subOp backend %l %r @>)
 
             | ME(Divide(l, r)) ->
-                withCache expr (fun () -> (build (ME l), build (ME r)) |> fun (l, r) -> <@ backend.div %l %r @>)
+                withCache expr (fun () -> (build (ME l), build (ME r)) |> fun (l, r) -> <@ divOp backend %l %r @>)
 
-            | ME(Sqrt x) -> withCache expr (fun () -> (build (ME x)) |> fun e -> <@ backend.sqrt %e @>)
+            | ME(Sqrt x) -> withCache expr (fun () -> (build (ME x)) |> fun e -> <@ sqrtOp backend %e @>)
 
             | ME(Power(l, r)) ->
-                withCache expr (fun () -> (build (ME l), build (ME r)) |> fun (l, r) -> <@ backend.pow %l %r @>)
+                withCache expr (fun () -> (build (ME l), build (ME r)) |> fun (l, r) -> <@ powOp backend %l %r @>)
 
-            | ME(Logarithm e) -> withCache expr (fun () -> (build (ME e)) |> fun e -> <@ backend.log %e @>)
+            | ME(Logarithm e) -> withCache expr (fun () -> (build (ME e)) |> fun e -> <@ logOp backend %e @>)
 
-            | ME(Exponential e) -> withCache expr (fun () -> (build (ME e)) |> fun e -> <@ backend.exp %e @>)
+            | ME(Exponential e) -> withCache expr (fun () -> (build (ME e)) |> fun e -> <@ expOp backend %e @>)
 
             | ME(Mod(l, r)) ->
                 withCache expr (fun () ->
                     (build (ME l), build (ME r))
-                    |> fun (l, r) -> <@ backend.sub %l (backend.mul %r (backend.floor (backend.div %l %r))) @>)
+                    |> fun (l, r) -> <@ subOp backend %l (mulOp backend %r (floorOp backend (divOp backend %l %r))) @>)
 
             | ME(Label(n, m)) -> (n, build (ME m)) |> fun (_, m) -> m
             | ME(StateAt(off, n)) -> context.GetState n off |> promote
@@ -573,68 +587,11 @@ module Language =
 
             | ME(Inverse(fn, targetSymbol, targetVal, lo, hi)) ->
                 withCache expr (fun () ->
-                    let xVar = Var(targetSymbol, typeof<'C>)
-                    let symbolsForFn = Map.empty.Add(targetSymbol, xVar)
-
-                    // Build x and one = x/x for AD lifting
-                    let xExpr: Expr<'C> = Expr.Var xVar |> Expr.Cast<'C>
-                    let oneVar = Var("one", typeof<'C>)
-                    let oneExpr: Expr<'C> = <@ backend.div %xExpr %xExpr @>
-
-                    let innerCache, innerBindings = Caching.makeBindingCache ()
-
-                    let fBody =
-                        if requiresGradients then
-                            // Make a custom AD lifter to multiply constants by
-                            // a one value that is tagged into the AD tape.
-                            let adLift (ex: Expr<'C>) : Expr<'C> =
-                                <@
-                                    let one = backend.div %xExpr %xExpr
-                                    backend.mul %ex one
-                                @>
-
-                            buildQuotationCore
-                                shouldCache
-                                innerCache
-                                backend
-                                inverseFn
-                                requiresGradients
-                                context
-                                symbolsForFn
-                                batchLength
-                                (ME fn)
-                            |> adLift
-                        else
-                            buildQuotationCore
-                                shouldCache
-                                innerCache
-                                backend
-                                inverseFn
-                                requiresGradients
-                                context
-                                symbolsForFn
-                                batchLength
-                                (ME fn)
-
-                    let innerPairs: (Var * Expr<'C>) list = innerBindings |> Seq.toList
-
-                    let fBodyWithLets: Expr<'C> =
-                        List.foldBack
-                            (fun (v, rhs) (acc: Expr<'C>) -> Expr.Cast<'C>(Expr.Let(v, rhs, acc)))
-                            innerPairs
-                            fBody
-
-                    let fBodyWithOne: Expr<'C> =
-                        Expr.Let(oneVar, oneExpr, fBodyWithLets) |> Expr.Cast<'C>
-
-                    let fLambda = Expr.Lambda(xVar, fBodyWithOne) |> Expr.Cast<'C -> 'C>
 
                     let targetExpr = build (ME targetVal)
                     let loExpr = build (ME lo)
                     let hiExpr = build (ME hi)
-                    let tol = backend.promote backend.atomic.constants.relTol batchLength
-                    let maxIter = 50
-                    inverseFn backend fLambda targetExpr loExpr hiExpr tol maxIter)
+                    inverseSolver.Solve shouldCache requiresGradients context batchLength (ME fn) targetSymbol targetExpr loExpr hiExpr)
 
             | ME(GreaterThan _)
             | ME(LessThan _)
@@ -721,6 +678,70 @@ module Language =
             <@ Scalar.toRaw (Map.find key %eExpr) @>
 
 
+        module InverseSolvers =
+
+            let internal compileInverseLambda<[<Measure>] 'u, 'S, 'T>
+                (shouldCache: ModelExpression<'u> -> bool)
+                (requiresGradients: bool)
+                (backend: NumericBackend<'S, 'T>)
+                (solver: InverseSolver<'S, 'T, 'u>)
+                (context: OpsContext<'S, 'u>)
+                (batchLen: int)
+                (targetSymbol: string)
+                (fn: ModelExpression<'u>)
+                : Expr<'T -> 'T> =
+
+                let xVar = Var(targetSymbol, typeof<'T>)
+                let xExpr: Expr<'T> = Expr.Var xVar |> Expr.Cast<'T>
+                let symbols = Map.empty.Add(targetSymbol, xVar)
+                let cache, bindings = Caching.makeBindingCache ()
+
+                let body =
+                    let raw = buildQuotationCore shouldCache cache backend solver requiresGradients context symbols batchLen fn
+                    if requiresGradients then
+                        <@ backend.mul %raw (backend.div %xExpr %xExpr) @>
+                    else
+                        raw
+
+                let bodyWithLets =
+                    List.foldBack
+                        (fun (v, rhs) (acc: Expr<'T>) -> Expr.Cast<'T>(Expr.Let(v, rhs, acc)))
+                        (bindings |> Seq.toList)
+                        body
+
+                let freeVars =
+                    bodyWithLets.GetFreeVars()
+                    |> Seq.filter (fun v -> v <> xVar)
+                    |> Seq.toList
+
+                let allVars = freeVars @ [ xVar ]
+                let typeArgs = (allVars |> List.map (fun v -> v.Type)) @ [ typeof<'T> ] |> List.toArray
+                let funcType = System.Linq.Expressions.Expression.GetFuncType typeArgs
+
+                let compiledDelegate =
+                    Expr.NewDelegate(funcType, allVars, bodyWithLets)
+                    |> LeafExpressionConverter.EvaluateQuotation
+
+                if freeVars.IsEmpty then
+                    let typedFunc = compiledDelegate :?> System.Func<'T, 'T>
+                    let fSharpFn: 'T -> 'T = fun x -> typedFunc.Invoke x
+                    let fExpr: Expr<'T -> 'T> = Expr.Value(fSharpFn, typeof<'T -> 'T>) |> Expr.Cast<'T -> 'T>
+                    fExpr
+                else
+                    let invokeMethod = funcType.GetMethod "Invoke"
+                    let delExpr = Expr.Value(compiledDelegate, funcType)
+                    let argExprs = allVars |> List.map Expr.Var
+                    let callExpr = Expr.Call(delExpr, invokeMethod, argExprs) |> Expr.Cast<'T>
+                    let sysFunc = Expr.NewDelegate(typeof<System.Func<'T, 'T>>, [ xVar ], callExpr) |> Expr.Cast<System.Func<'T, 'T>>
+                    <@ FuncConvert.FromFunc %sysFunc @>
+
+            let rec bisectSolver (backend: NumericBackend<'S, 'C>) : InverseSolver<'S, 'C, 'u> =
+                { Solve = fun shouldCache reqGrad ctx batchLen fn sym target lo hi ->
+                    let fExpr = compileInverseLambda shouldCache reqGrad backend (bisectSolver backend) ctx batchLen sym fn
+                    let tol = backend.promote backend.atomic.constants.relTol batchLen
+                    <@ Statistics.RootFinding.bisect backend %fExpr %target %lo %hi tol 50 @> }
+
+
         /// Compile a rate-based (e.g. ODE) model expression into an internal
         /// `RateEquation` for use in model-fitting.
         /// Currently hard-coded such that 'S = 'C (i.e. is a degenerate backend / scalar).
@@ -760,7 +781,7 @@ module Language =
 
             // NB The quotation compiler doesn't currently support units. Strip here and reapply later.
             let exprNoUnit = expr |> fun (ME expr) -> expr |> ME
-            let core: Expr<'S> = buildQuotationCached backend ctx inverseFn Map.empty exprNoUnit
+            let core: Expr<'S> = buildQuotationCached backend ctx (InverseSolvers.bisectSolver backend) Map.empty exprNoUnit
 
             // Convert from 'stateUnit/'timeUnit to internal state/'timeUnit
             let body =
@@ -827,7 +848,7 @@ module Language =
             let exprNoUnit = expr |> fun (ME expr) -> expr |> ME
 
             let core: Expr<'S> =
-                buildQuotationCached backend discreteContext inverseFn Map.empty exprNoUnit
+                buildQuotationCached backend discreteContext (InverseSolvers.bisectSolver backend) Map.empty exprNoUnit
 
             let coreExpr =
                 <@ %core |> Scalar.ofRaw backend |> Scalar.retype<'S, 1, ModelSystem.state> @> // Retype unit back here
@@ -899,11 +920,12 @@ module Language =
                   Environment = fun _ -> failwith "Environment not supported in measures"
                   GetState =
                     fun name t ->
+                        let key = ShortCode.create name |> Option.defaultWith(fun _ -> failwithf "'%s' is not a valid state key name" name)
+                        let offset = Units.removeUnitFromInt t
                         <@
                             let states = %%Expr.Var statesVar: CodedMap<FsVector<'S, 'V, ModelSystem.state>>
-                            let vec = states |> Map.tryFindBy (fun n -> n.Value = name) |> Option.get
-
-                            Vector.itemAt backend ((%%Expr.Var tIdxVar: int) + Units.removeUnitFromInt t) vec
+                            let vec = states |> Map.find key
+                            Vector.itemAt backend ((%%Expr.Var tIdxVar: int) + offset) vec
                             |> Scalar.toRaw
                         @>
                   TimeVal = <@ Units.intToFloat (%%Expr.Var tIdxVar: int) |> backend.atomic.fromFloatS @>
@@ -911,12 +933,25 @@ module Language =
 
             // NB The quotation compiler doesn't currently support units. Strip here and reapply later.
             let exprNoUnit = expr |> fun (ME expr) -> expr |> ME
-            let core: Expr<'S> = buildQuotationCached backend ctx inverseFn Map.empty exprNoUnit
+            let core: Expr<'S> = buildQuotationCached backend ctx (InverseSolvers.bisectSolver backend) Map.empty exprNoUnit
 
-            <@ %core |> Scalar.ofRaw backend |> Scalar.retype<'S, 1, ModelSystem.state> @> // Retype unit on here
-            |> fun body -> Expr.Lambda(pVar, Expr.Lambda(statesVar, Expr.Lambda(thisVar, Expr.Lambda(tIdxVar, body))))
-            |> LeafExpressionConverter.EvaluateQuotation
-            |> unbox<ModelSystem.Measurement<'S, 'V, 'stateUnit>>
+            let body = <@ %core |> Scalar.ofRaw backend |> Scalar.retype<'S, 1, ModelSystem.state> @>
+            let funcType =
+                typedefof<System.Func<_, _, _, _, _>>.MakeGenericType
+                    [| pVar.Type; statesVar.Type; thisVar.Type; tIdxVar.Type; body.Type |]
+
+            let compiled =
+                Expr.NewDelegate(funcType, [ pVar; statesVar; thisVar; tIdxVar ], body)
+                |> LeafExpressionConverter.EvaluateQuotation
+                |> unbox<
+                    System.Func<
+                        FsVector<'S, 'V, ``parameter``>,
+                        CodedMap<FsVector<'S, 'V, ModelSystem.state>>,
+                        FsScalar<'S, ModelSystem.state>,
+                        int,
+                        FsScalar<'S, ModelSystem.state>>>
+
+            fun pars states thisVal tIdx -> compiled.Invoke(pars, states, thisVal, tIdx)
 
         let compileInitialiser<[<Measure>] 'stateUnit, 'S, 'V> backend parameters (expr: ModelExpression<'stateUnit>) =
 
@@ -961,7 +996,7 @@ module Language =
 
             // NB The quotation compiler doesn't currently support units. Strip here and reapply later.
             let exprNoUnit = expr |> fun (ME expr) -> expr |> ME
-            let core: Expr<'S> = buildQuotationCached backend ctx inverseFn Map.empty exprNoUnit
+            let core: Expr<'S> = buildQuotationCached backend ctx (InverseSolvers.bisectSolver backend) Map.empty exprNoUnit
 
             <@ %core |> Scalar.ofRaw backend |> Scalar.retype<'S, 1, ModelSystem.state> @> // Retype unit on here.
             |> fun body -> Expr.Lambda(pVar, Expr.Lambda(eVar, Expr.Lambda(bVar, body)))
@@ -1031,7 +1066,7 @@ module Language =
                     do! requirements l
                     do! requirements r
                 | IsFinite x -> do! requirements x
-                | Inverse(expr, symbol, targetValue, lo, hi) ->
+                | Inverse(expr, _, targetValue, lo, hi) ->
                     do! requirements expr
                     do! requirements targetValue
                     do! requirements lo
