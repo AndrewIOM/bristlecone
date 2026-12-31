@@ -580,9 +580,6 @@ module Language =
                     let t' = build (ME t)
                     let f' = build (ME f)
                     Branching.blendConditional backend c' t' f'
-                // if requiresGradients then Branching.blendConditional backend c' t' f'
-                // else Branching.simple backend c' t' f'
-                // TODO Simple case can't work on vectorised code.
                 )
 
             | ME(Inverse(fn, targetSymbol, targetVal, lo, hi)) ->
@@ -680,6 +677,13 @@ module Language =
 
         module InverseSolvers =
 
+            type internal CompiledInverse<'T> =
+                | Closed of fExpr: Expr<'T -> 'T> * evalFn: ('T -> 'T)
+                | Open of fExpr: Expr<'T -> 'T>
+
+            /// Returns the compiled inverse expression, plus
+            /// an indication of if it is closed (i.e., it doesn't
+            /// rely on any external inputs).
             let internal compileInverseLambda<[<Measure>] 'u, 'S, 'T>
                 (shouldCache: ModelExpression<'u> -> bool)
                 (requiresGradients: bool)
@@ -688,8 +692,7 @@ module Language =
                 (context: OpsContext<'S, 'u>)
                 (batchLen: int)
                 (targetSymbol: string)
-                (fn: ModelExpression<'u>)
-                : Expr<'T -> 'T> =
+                (fn: ModelExpression<'u>) =
 
                 let xVar = Var(targetSymbol, typeof<'T>)
                 let xExpr: Expr<'T> = Expr.Var xVar |> Expr.Cast<'T>
@@ -723,23 +726,52 @@ module Language =
                     |> LeafExpressionConverter.EvaluateQuotation
 
                 if freeVars.IsEmpty then
+
                     let typedFunc = compiledDelegate :?> System.Func<'T, 'T>
                     let fSharpFn: 'T -> 'T = fun x -> typedFunc.Invoke x
                     let fExpr: Expr<'T -> 'T> = Expr.Value(fSharpFn, typeof<'T -> 'T>) |> Expr.Cast<'T -> 'T>
-                    fExpr
+                    Closed(fExpr, fSharpFn)
                 else
                     let invokeMethod = funcType.GetMethod "Invoke"
                     let delExpr = Expr.Value(compiledDelegate, funcType)
                     let argExprs = allVars |> List.map Expr.Var
                     let callExpr = Expr.Call(delExpr, invokeMethod, argExprs) |> Expr.Cast<'T>
                     let sysFunc = Expr.NewDelegate(typeof<System.Func<'T, 'T>>, [ xVar ], callExpr) |> Expr.Cast<System.Func<'T, 'T>>
-                    <@ FuncConvert.FromFunc %sysFunc @>
+                    Open <@ FuncConvert.FromFunc %sysFunc @>
+
+            let private tryEvalClosed<'T> (expr: Expr<'T>) : 'T option =
+                if expr.GetFreeVars() |> Seq.isEmpty then
+                    Some(LeafExpressionConverter.EvaluateQuotation expr :?> 'T)
+                else None
 
             let rec bisectSolver (backend: NumericBackend<'S, 'C>) : InverseSolver<'S, 'C, 'u> =
                 { Solve = fun shouldCache reqGrad ctx batchLen fn sym target lo hi ->
                     let fExpr = compileInverseLambda shouldCache reqGrad backend (bisectSolver backend) ctx batchLen sym fn
                     let tol = backend.promote backend.atomic.constants.relTol batchLen
-                    <@ Statistics.RootFinding.bisect backend %fExpr %target %lo %hi tol 50 @> }
+
+                    match fExpr, tryEvalClosed lo, tryEvalClosed hi with
+                    | Closed(fExpr, _), Some loVal, Some hiVal ->
+                        // Short-cut. The function is not dependent on external inputs,
+                        // so it is evaluated on a grid to make the bisect require minimal
+                        // solves at runtime.
+                        let nGrid = 256
+                        printfn "DEBUG Solving 256x grid"
+                        let gridFn =
+                            match compileInverseLambda shouldCache false backend (bisectSolver backend) ctx (nGrid + 1) sym fn with
+                            | Closed(_, eval) -> eval
+                            | Open _ -> failwith "Cannot reach here"
+                        let gridX = Statistics.RootFinding.Interval.makeGrid backend nGrid loVal hiVal
+                        let gridY = gridX |> Array.map gridFn
+                        printfn "DEBUG Built 256x grid?"
+
+                        <@
+                            let lo', hi' = Statistics.RootFinding.Interval.narrowBatch backend gridX gridY %target %lo %hi
+                            Statistics.RootFinding.bisect backend %fExpr %target lo' hi' tol 4
+                        @>
+                    | Closed(fn, _), _, _
+                    | Open fn, _, _ ->
+                        <@ Statistics.RootFinding.bisect backend %fn %target %lo %hi tol 50 @>
+                }
 
 
         /// Compile a rate-based (e.g. ODE) model expression into an internal

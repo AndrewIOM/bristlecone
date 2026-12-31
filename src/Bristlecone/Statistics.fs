@@ -256,8 +256,6 @@ module RootFinding =
             secant engine (n + 1) maxIter f x1 x
 
     /// Bisect method for finding root of non-linear equations.
-    /// `adSafe` keeps within tensor space for all operations,
-    /// but is substantially slower owing to two casts.
     let bisect
         (backend: NumericBackend<'S, 'C>)
         (f: 'C -> 'C)
@@ -325,24 +323,75 @@ module RootFinding =
 
         open Bristlecone.Numerics.Typed
 
-// /// A scalar version for working with single-value problems.
-// module Scalar =
+        let makeGrid (backend: NumericBackend<'S,'C>) (n: int) (lo: 'C) (hi: 'C) =
+            Stats.linspace backend lo hi (n + 1)
 
-//     let makeGrid numEng (n: int) (lo: TypedScalar<'S,'u>) (hi: TypedScalar<'S,'u>) =
-//         Stats.linspace numEng lo hi (n + 1)
+        /// Fast O(log2 N) binary search over precomputed `'C` grids (8 steps for N = 256).
+        /// Uses `backend.reduce` + `toFloatS` so `'S` and `'C` need no equality constraints.
+        let narrowBatch
+            (backend: NumericBackend<'S, 'C>)
+            (gridX: 'C[])
+            (gridY: 'C[])
+            (target: 'C)
+            (lo: 'C)
+            (hi: 'C)
+            : 'C * 'C =
 
-//     let detectOutOfRange (penaltyScale: TypedScalar<'S,1>) (target: TypedScalar<'S,'u>) (values: TypedVector<'S,'V,'u>) =
-//         let fLo, fHi = Vector.itemAt 0 values, Vector.itemAt (Vector.length values - 1) values
-//         let below = Scalar.lt target fLo |> fun m -> Typed.clamp (Typed.sumVector m) Typed.Constants.zero Typed.Constants.one
+            let len      = backend.length target
+            let one      = backend.promote backend.atomic.constants.one len
+            let n        = gridX.Length - 1
+            let sumMask m = backend.reduce backend.atomic.addS m |> backend.atomic.toFloatS
 
-//         let above = Typed.gt target fHi |> fun m -> Typed.clamp (m.sum ()) Typed.Constants.zero Typed.Constants.one
-//         let outOfRange = below + above
-//         let inRange = Typed.Constants.one - outOfRange
+            // 1. Ascending vs descending check & out-of-range mask
+            let asc      = backend.lt gridY.[0] gridY.[n]
+            let desc     = backend.sub one asc
+            let minY     = backend.add (backend.mul asc gridY.[0]) (backend.mul desc gridY.[n])
+            let maxY     = backend.add (backend.mul asc gridY.[n]) (backend.mul desc gridY.[0])
+            let inRange  = backend.mul (backend.lt minY target) (backend.lt target maxY)
+            let outRange = backend.sub one inRange
 
-//         let dist = (fLo - target) * below + (target - fHi) * above
-//         let penalty = Typed.pow dist Typed.Constants.two * penaltyScale
+            // 2. O(log2 N) binary search (8 steps when len = 1 or all batch lanes agree)
+            let rec search l r =
+                if r - l <= 1 then
+                    gridX.[l], gridX.[r]
+                else
+                    let mid = (l + r) >>> 1
+                    let goRight =
+                        backend.add
+                            (backend.mul asc (backend.lt gridY.[mid] target))
+                            (backend.mul desc (backend.lt target gridY.[mid]))
 
-//         below, above, outOfRange, inRange, penalty
+                    let rightCount = sumMask goRight
+                    if rightCount > float len - 0.5 then
+                        // All lanes go right (always taken when len = 1 and goRight = 1)
+                        search mid r
+                    elif rightCount < 0.5 then
+                        // All lanes go left (always taken when len = 1 and goRight = 0)
+                        search l mid
+                    else
+                        // Mixed batch lanes (future vectorized case): blend both halves
+                        let keepLeft = backend.sub one goRight
+                        let xL1, xR1 = search mid r
+                        let xL0, xR0 = search l mid
+                        backend.add (backend.mul goRight xL1) (backend.mul keepLeft xL0),
+                        backend.add (backend.mul goRight xR1) (backend.mul keepLeft xR0)
+
+            let loNarrow, hiNarrow = search 0 n
+            backend.add (backend.mul inRange loNarrow) (backend.mul outRange lo),
+            backend.add (backend.mul inRange hiNarrow) (backend.mul outRange hi)
+
+            // let detectOutOfRange (penaltyScale: FsScalar<'S,1>) (target: FsScalar<'S,'u>) (values: FsVector<'S,'V,'u>) =
+            //     let fLo, fHi = Vector.itemAt 0 values, Vector.itemAt (Vector.length values - 1) values
+            //     let below = Scalar.lt target fLo |> fun m -> Typed.clamp (Typed.sumVector m) Typed.Constants.zero Typed.Constants.one
+
+            //     let above = Typed.gt target fHi |> fun m -> Typed.clamp (m.sum ()) Typed.Constants.zero Typed.Constants.one
+            //     let outOfRange = below + above
+            //     let inRange = Typed.Constants.one - outOfRange
+
+            //     let dist = (fLo - target) * below + (target - fHi) * above
+            //     let penalty = Typed.pow dist Typed.Constants.two * penaltyScale
+
+            //     below, above, outOfRange, inRange, penalty
 
 //     let narrowInterval (grid: TypedVector<'u>) (values: TypedVector<'u>) (target: TypedScalar<'u>) =
 //         let n = grid.nelement - 1

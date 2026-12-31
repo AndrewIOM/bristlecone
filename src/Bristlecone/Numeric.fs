@@ -518,21 +518,21 @@ module Stats =
         b.atomic.divS total len
 
     let linspace
-        (engine: NumericEngine<'S, 'V, 'M>)
-        (start: FsScalar<'S, 'u>)
-        (stop: FsScalar<'S, 'u>)
+        (backend: NumericBackend<'S,'C>)
+        (start: 'C)
+        (stop: 'C)
         (num: int)
-        : FsVector<'S, 'V, 'u> =
+        : 'C[] =
         if num <= 1 then
             failwith "Cannot space less than two points along a line"
 
-        let steps = ofScalar start.Backend (float (num - 1))
-        let stepSize = (stop - start) / steps
+        let len = backend.length start
+        let steps = backend.promote (backend.atomic.fromFloatS (float num)) len
+        let stepSize = backend.div (backend.sub stop start) steps
 
         Array.init num (fun i ->
-            let idx = ofScalar start.Backend (float i)
-            start + idx * stepSize)
-        |> Vector.ofArray engine.vectorBackend engine.vectorAccess
+            let idx = backend.promote (backend.atomic.fromFloatS (float i)) len
+            backend.add start (backend.mul idx stepSize))
 
     let stack1D
         vectorBackend
