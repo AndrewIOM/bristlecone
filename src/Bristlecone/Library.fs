@@ -23,7 +23,11 @@ module Bristlecone =
         { TimeHandling = Discrete
           OptimiseWith = Optimisation.Amoeba.single Optimisation.Amoeba.Solver.Default
           LogTo = Console.logger 1000<iteration>
-          Random = MathNet.Numerics.Random.MersenneTwister true
+          CreateRandom =
+            fun seed ->
+                let seed = seed |> Option.defaultWith (fun _ -> System.Random.Shared.Next ())
+                MathNet.Numerics.Random.MersenneTwister(seed,false), seed
+          Seed = None
           ToModelTime = DateMode.Conversion.CalendarDates.toYears
           InterpolationGlobal = Solver.InterpolationMode.Lower
           InterpolationPerVariable = Map.empty
@@ -35,7 +39,11 @@ module Bristlecone =
         { TimeHandling = Continuous <| Integration.RungeKutta.rk4
           OptimiseWith = Optimisation.Amoeba.swarm 5 10 Optimisation.Amoeba.Solver.Default
           LogTo = Console.logger 1000<iteration>
-          Random = MathNet.Numerics.Random.MersenneTwister true
+          CreateRandom =
+            fun seed ->
+                let seed = seed |> Option.defaultWith (fun _ -> System.Random.Shared.Next ())
+                MathNet.Numerics.Random.MersenneTwister(seed,false), seed
+          Seed = None
           ToModelTime = DateMode.Conversion.CalendarDates.toYears
           InterpolationGlobal = Solver.InterpolationMode.Lower
           InterpolationPerVariable = Map.empty
@@ -59,7 +67,8 @@ module Bristlecone =
         { TimeHandling = engine.TimeHandling
           OptimiseWith = engine.OptimiseWith
           LogTo = engine.LogTo
-          Random = engine.Random
+          CreateRandom = engine.CreateRandom
+          Seed = engine.Seed
           ToModelTime = fn
           InterpolationGlobal = engine.InterpolationGlobal
           InterpolationPerVariable = engine.InterpolationPerVariable
@@ -76,7 +85,7 @@ module Bristlecone =
     /// with a specific seed.
     let withSeed seed (engine: EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'space>) =
         { engine with
-            Random = MathNet.Numerics.Random.MersenneTwister(seed, true) }
+            Seed = Some seed }
 
     /// Use a custom integration method
     let withContinuousTime t (engine: EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'space>) =
@@ -93,15 +102,13 @@ module Bristlecone =
         { TimeHandling = engine.TimeHandling
           OptimiseWith = optim
           LogTo = engine.LogTo
-          Random = engine.Random
+          CreateRandom = engine.CreateRandom
+          Seed = engine.Seed
           ToModelTime = engine.ToModelTime
           InterpolationGlobal = engine.InterpolationGlobal
           InterpolationPerVariable = engine.InterpolationPerVariable
           Backend = engine.Backend
           Conditioning = engine.Conditioning }
-
-    // let withGradientDescent engine =
-    //     withCustomOptimisation (Optimisation.Amoeba.single Optimisation.Amoeba.Solver.Default) engine
 
     let withTunedMCMC tuning engine =
         withCustomOptimisation (Optimisation.MonteCarlo.randomWalk tuning) engine
@@ -163,28 +170,26 @@ module Bristlecone =
 
     module internal Metadata =
 
-        let genMetadata (conditioned: Solver.Conditioning.Resolved<'S, 'date, 'yearType, 'timespan>) timeTaken =
+        let genMetadata (conditioned: Solver.Conditioning.Resolved<'S, 'date, 'yearType, 'timespan>) timeTaken seed =
             let version = Reflection.Assembly.GetExecutingAssembly().GetName().Version
+            let joinValues items = items |> Seq.map (fun (s: ShortCode.ShortCode) -> s.Value) |> String.concat ", "
+
+            let observed = joinValues conditioned.StatesObservedForSolver.Keys
+            let hidden = joinValues (Map.keys conditioned.StatesHiddenForSolver)
+            let exog =
+                conditioned.ExogenousForSolver
+                |> Option.map (fun t -> joinValues t.Keys)
+                |> Option.defaultValue ""
 
             [ "Bristlecone: version", version.ToString()
               "Data: conditioning", conditioned.Log |> Option.defaultValue ""
-              "Model: states (observed)",
-              conditioned.StatesObservedForSolver.Keys
-              |> List.map (fun s -> s.Value)
-              |> String.concat ", "
-              "Model: states (hidden)",
-              Map.keys conditioned.StatesHiddenForSolver
-              |> Seq.map (fun s -> s.Value)
-              |> String.concat ", "
-              "Model: time-series used in likelihood calculation",
-              Map.keys conditioned.StatesHiddenForSolver
-              |> Seq.map (fun s -> s.Value)
-              |> String.concat ", "
-              "Model: time-varying values",
-              conditioned.ExogenousForSolver
-              |> Option.map (fun t -> t.Keys |> List.map (fun s -> s.Value) |> String.concat ", ")
-              |> Option.defaultValue ""
-              "Fit: time taken (seconds)", sprintf "%f" timeTaken ]
+              "Model: states (observed)", observed
+              "Model: states (hidden)", hidden
+              "Model: time-series used in likelihood calculation", hidden
+              "Model: time-varying values", exog
+              "Fit: time taken (seconds)", sprintf "%f" timeTaken
+              "Fit: random seed", string seed ]
+
 
     let private dynamicVariableKeys (models: ModelSystem.ModelForm<'S, 'V, 'modelTimeUnit>) =
         match models with
@@ -418,8 +423,9 @@ module Bristlecone =
                   EvaluateVectorised = fun p -> failwith "vectorised objective unavailable" // TODO
                 }
 
+            let rng, actualSeed = engine.CreateRandom engine.Seed
             let optimise =
-                engine.OptimiseWith.Optimise engine.Random engine.LogTo endCondition optimConfig.Domain None
+                engine.OptimiseWith.Optimise rng engine.LogTo endCondition optimConfig.Domain None
 
             let result, timeTaken = measureTime (fun _ -> objective |> evaluator |> optimise)
 
@@ -487,7 +493,7 @@ module Bristlecone =
                       ReplicateNumber = r.Replicate
                       Results = r.Results |> toRealSpaceSolutions engine.Backend optimConfig })
 
-            let metadata = Metadata.genMetadata conditioned timeTaken
+            let metadata = Metadata.genMetadata conditioned timeTaken actualSeed
 
             return
                 { ResultId = resultId
@@ -828,7 +834,8 @@ module Bristlecone =
                     | Resolution.Variable -> failwith "Cannot boostrap variable resolution data"
                     | Resolution.Fixed f -> f
 
-                let subset = TimeSeries.Bootstrap.removeSingle engine.Random stepping s
+                let rng, _ = engine.CreateRandom engine.Seed
+                let subset = TimeSeries.Bootstrap.removeSingle rng stepping s
                 let result = fit engine endCondition subset model
 
                 engine.LogTo <| GeneralEvent(sprintf "Completed bootstrap %i" numberOfTimes)

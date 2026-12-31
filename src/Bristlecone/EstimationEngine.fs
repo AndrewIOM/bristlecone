@@ -293,7 +293,8 @@ module EstimationEngine =
           ToModelTime: DateMode.Conversion.ResolutionToModelUnits<'date, 'timespan, 'modelTimeUnit>
           InterpolationGlobal: Solver.InterpolationMode
           InterpolationPerVariable: CodedMap<Solver.InterpolationMode>
-          Random: Random }
+          Seed: int option
+          CreateRandom: int option -> Random * int }
 
     type SimulationEngine<'date, 'timespan, [<Measure>] 'modelTimeUnit, 'S, 'V, 'M> =
         { NumEngine: Numerics.NumericEngine<'S, 'V, 'M>

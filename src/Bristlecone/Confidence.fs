@@ -98,7 +98,11 @@ module ProfileLikelihood =
             { TimeHandling = engine.TimeHandling
               OptimiseWith = perturb
               LogTo = engine.LogTo
-              Random = engine.Random
+              CreateRandom =
+                  fun seed ->
+                      let seed = seed |> Option.defaultWith (fun _ -> System.Random.Shared.Next ())
+                      MathNet.Numerics.Random.MersenneTwister(seed,false), seed
+              Seed = None
               ToModelTime = engine.ToModelTime
               InterpolationGlobal = engine.InterpolationGlobal
               InterpolationPerVariable = engine.InterpolationPerVariable

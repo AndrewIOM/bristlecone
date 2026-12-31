@@ -296,9 +296,11 @@ module Test =
             (model: ModelSystem.ModelSystem<'S, 'V, 'modelTimeUnit>)
             attempts
             =
-            let randomPool = Parameter.Pool.drawRandom engine.Random model.Parameters
+            let rng, _ = engine.CreateRandom engine.Seed
 
-            let series = tryGenerateData' engine model settings engine.Random randomPool
+            let randomPool = Parameter.Pool.drawRandom rng model.Parameters
+
+            let series = tryGenerateData' engine model settings rng randomPool
 
             engine.LogTo <| Logging.GeneralEvent(sprintf "Series = %A" series)
 
