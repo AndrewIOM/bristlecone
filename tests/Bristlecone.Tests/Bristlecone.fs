@@ -83,7 +83,11 @@ let defaultEngine () =
       OptimiseWith = Optimisation.None.none ()
       LogTo = ignore
       ToModelTime = DateMode.Conversion.CalendarDates.toDays
-      Random = MathNet.Numerics.Random.MersenneTwister(1000,true)
+      CreateRandom =
+        fun seed -> 
+            let seed = seed |> Option.defaultValue 1000
+            MathNet.Numerics.Random.MersenneTwister(seed,false), seed
+      Seed = Some 1000
       InterpolationGlobal = Solver.InterpolationMode.Lower
       InterpolationPerVariable = Map.empty
       Conditioning = Conditioning.RepeatFirstDataPoint }
@@ -94,7 +98,11 @@ let defaultEngineDiscrete () =
       OptimiseWith = Optimisation.None.none ()
       LogTo = ignore
       ToModelTime = DateMode.Conversion.CalendarDates.toDays
-      Random = MathNet.Numerics.Random.MersenneTwister(1000,true)
+      CreateRandom =
+        fun seed -> 
+            let seed = seed |> Option.defaultValue 1000
+            MathNet.Numerics.Random.MersenneTwister(seed,false), seed
+      Seed = Some 1000
       InterpolationGlobal = Solver.InterpolationMode.Lower
       InterpolationPerVariable = Map.empty
       Conditioning = Conditioning.RepeatFirstDataPoint }

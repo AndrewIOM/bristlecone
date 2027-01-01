@@ -279,7 +279,13 @@ module RootFinding =
             let fc = backend.sub (f c) target
 
             if i >= maxIter then
-                c
+                // One interpolation step at the end
+                let denom = backend.sub fb fa
+                let isZeroDenom = backend.eq denom zero
+                let safeDenom = backend.add denom (backend.mul isZeroDenom one)
+                let secant = backend.sub a (backend.div (backend.mul fa (backend.sub b a)) safeDenom)
+                let useSecant = backend.sub one isZeroDenom
+                backend.add (backend.mul c isZeroDenom) (backend.mul secant useSecant)
             else
                 let mask1 = backend.lt (backend.abs fc) tol
                 let mask2 = backend.lt (backend.mul (backend.sub b a) half) tol

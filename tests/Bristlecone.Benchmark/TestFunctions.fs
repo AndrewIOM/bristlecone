@@ -324,7 +324,7 @@ module Timeseries =
                 |> Bristlecone.withOutput logger
                 |> Bristlecone.withTimeConversion DateMode.Conversion.CalendarDates.toDays
 
-            let syntheticAnomaly = Dendro.Environment.Synthetic.temperatureAnomaly 0.8 1.<celsius> engine.Random
+            let syntheticAnomaly = Dendro.Environment.Synthetic.temperatureAnomaly 0.8 1.<celsius> (engine.CreateRandom None |> fst)
 
             let settings =
                 Test.create
