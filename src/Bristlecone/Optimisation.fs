@@ -1563,9 +1563,23 @@ module MonteCarlo =
                     f
 
             let theta = saResult |> Optimiser.tryGetBest |> Option.get |> snd
-
+            
             let randomWalkCov =
-                TuningMode.covarianceFromStandardDeviations 10000 random saScales
+                let diagCov =
+                    MathNet.Numerics.LinearAlgebra.DenseMatrix.init saScales.Length saScales.Length (fun i j ->
+                        if i = j then saScales.[i] * saScales.[i]
+                        else LanguagePrimitives.FloatWithMeasure 0.0)
+
+                let lowTempTrace =
+                    saResult
+                    |> List.filter (fun s -> s.Component = "Simulated annealing")
+                    |> List.collect (fun s -> s.Results)
+                    |> List.truncate 1000
+
+                if lowTempTrace.Length >= max 20 (2 * saScales.Length) then
+                    TuningMode.covarianceAllTime 0.75 lowTempTrace diagCov
+                else
+                    diagCov
 
             let walk =
                 RandomWalk.randomWalk' randomWalkCov 1.0 theta [] random writeOut endCon domain f
