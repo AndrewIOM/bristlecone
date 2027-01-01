@@ -398,7 +398,11 @@ module Language =
 
         /// A marker to know if a bitmask, which
         /// represents a boolean value as 0 or 1.
+        [<Struct>]
         type Bitmask<'S> = Bitmask of 'S
+
+        module internal Bitmask =
+            let unwrap (Bitmask m) = m
 
         let rec buildBool<'S, 'C>
             (buildQuotation: (ModelExpression<'u> -> Expr<'C>))
@@ -431,7 +435,7 @@ module Language =
         /// Different branching techniques for AD-based computation.
         module internal Branching =
 
-            let private blendOp (b: NumericBackend<'S, 'C>) (Bitmask mask) t f =
+            let private blendOp (b: NumericBackend<'S, 'C>) (mask: 'C) t f =
                 let len = b.length t
                 let oneVec = b.promote b.atomic.constants.one len
                 let invMask = b.sub oneVec mask
@@ -441,7 +445,9 @@ module Language =
             /// evaluates both sides. If a NaN is present, it will contaminate the
             /// whole operation despite being in the unused case.
             let blendConditional (backend: NumericBackend<'S, 'C>) (c: Expr<Bitmask<'C>>) t f =
-                <@ blendOp backend %c %t %f @>
+                <@ 
+                    blendOp backend (Bitmask.unwrap %c) %t %f
+                @>
 
             /// For situations where we don't need gradients, use F# control flow.
             /// Only works for simple scalar cases.
@@ -665,12 +671,12 @@ module Language =
 
         let getEnvironment eVar name : Expr<'S> =
             let key =
-                match name |> ShortCode.create with
+                match ShortCode.create name with
                 | Some k -> k
                 | None -> failwithf "'%s' is not a valid environment key name" name
 
             let eExpr =
-                Expr.Var eVar |> Expr.Cast<CodedMap<FsScalar<'S, ModelSystem.``environment``>>>
+                Expr.Cast<CodedMap<FsScalar<'S, ModelSystem.``environment``>>> (Expr.Var eVar)
 
             <@ Scalar.toRaw (Map.find key %eExpr) @>
 
@@ -755,14 +761,12 @@ module Language =
                         // so it is evaluated on a grid to make the bisect require minimal
                         // solves at runtime.
                         let nGrid = 256
-                        printfn "DEBUG Solving 256x grid"
                         let gridFn =
                             match compileInverseLambda shouldCache false backend (bisectSolver backend) ctx (nGrid + 1) sym fn with
                             | Closed(_, eval) -> eval
                             | Open _ -> failwith "Cannot reach here"
                         let gridX = Statistics.RootFinding.Interval.makeGrid backend nGrid loVal hiVal
                         let gridY = gridX |> Array.map gridFn
-                        printfn "DEBUG Built 256x grid?"
 
                         <@
                             let lo', hi' = Statistics.RootFinding.Interval.narrowBatch backend gridX gridY %target %lo %hi
@@ -773,6 +777,20 @@ module Language =
                         <@ Statistics.RootFinding.bisect backend %fn %target %lo %hi tol 50 @>
                 }
 
+        let rec assertNoClosureLambdas (expr: Expr) =
+            match expr with
+            | Patterns.Let(_, rhs, body) ->
+                assertNoClosureLambdas rhs
+                assertNoClosureLambdas body
+            | Patterns.Lambda(v, _) ->
+                failwithf "Compilation regression: unexpected closure Lambda(%s : %s) inside quotation." v.Name v.Type.Name
+            | Patterns.NewDelegate(t, _, _) ->
+                failwithf "Compilation regression: unexpected NewDelegate(%s) inside quotation." t.Name
+            | ExprShape.ShapeVar _ -> ()
+            | ExprShape.ShapeLambda(_, body) ->
+                assertNoClosureLambdas body
+            | ExprShape.ShapeCombination(_, args) ->
+                List.iter assertNoClosureLambdas args
 
         /// Compile a rate-based (e.g. ODE) model expression into an internal
         /// `RateEquation` for use in model-fitting.
@@ -799,17 +817,12 @@ module Language =
                 { GetParameter =
                     fun name ->
                         let idx = pIndex.[name]
-
-                        <@
-                            (%%Expr.Var pVar: FsVector<'S, 'V, ``parameter``>)
-                            |> Vector.itemAt backend idx
-                            |> Scalar.toRaw
-                        @>
+                        <@ Scalar.toRaw (Vector.itemAt backend idx (%%Expr.Var pVar: FsVector<'S, 'V, ``parameter``>)) @>
                   ParameterIndex = paramIndex parameters
                   Environment = fun name -> getEnvironment eVar name
                   GetState = fun name _ -> getEnvironment eVar name
-                  TimeVal = <@ (%%Expr.Var tVar: FsScalar<'S, 'timeUnit>) |> Scalar.toRaw @>
-                  ThisVal = <@ (%%Expr.Var xVar: FsScalar<'S, 'stateUnit>) |> Scalar.toRaw @> }
+                  TimeVal = <@ Scalar.toRaw (%%Expr.Var tVar: FsScalar<'S, 'timeUnit>) @>
+                  ThisVal = <@ Scalar.toRaw (%%Expr.Var xVar: FsScalar<'S, 'stateUnit>) @> }
 
             // NB The quotation compiler doesn't currently support units. Strip here and reapply later.
             let exprNoUnit = expr |> fun (ME expr) -> expr |> ME
@@ -817,11 +830,9 @@ module Language =
 
             // Convert from 'stateUnit/'timeUnit to internal state/'timeUnit
             let body =
-                <@
-                    %core
-                    |> Scalar.ofRaw backend
-                    |> Scalar.retype<'S, 1, ModelSystem.state / 'timeUnit>
-                @>
+                <@ Scalar.retype<'S, 1, ModelSystem.state / 'timeUnit> (Scalar.ofRaw backend %core) @>
+
+            assertNoClosureLambdas body
 
             let funcType =
                 typedefof<System.Func<_, _, _, _, _>>.MakeGenericType
@@ -864,17 +875,12 @@ module Language =
                 { GetParameter =
                     fun name ->
                         let idx = pIndex.[name]
-
-                        <@
-                            (%%Expr.Var pVar: FsVector<'S, 'V, ``parameter``>)
-                            |> Vector.itemAt backend idx
-                            |> Scalar.toRaw
-                        @>
+                        <@ Scalar.toRaw (Vector.itemAt backend idx (%%Expr.Var pVar: FsVector<'S, 'V, ``parameter``>)) @>
                   ParameterIndex = pIndex
                   Environment = fun name -> getEnvironment eVar name
                   GetState = fun name _ -> getEnvironment eVar name
-                  TimeVal = <@ (%%Expr.Var tVar: FsScalar<'S, 'timeUnit>) |> Scalar.toRaw @>
-                  ThisVal = <@ (%%Expr.Var xVar: FsScalar<'S, 'stateUnit>) |> Scalar.toRaw @> }
+                  TimeVal = <@ Scalar.toRaw (%%Expr.Var tVar: FsScalar<'S, 'timeUnit>) @>
+                  ThisVal = <@ Scalar.toRaw (%%Expr.Var xVar: FsScalar<'S, 'stateUnit>) @> }
 
             // NB The quotation compiler doesn't currently support units. Strip here and reapply later.
             let exprNoUnit = expr |> fun (ME expr) -> expr |> ME
@@ -883,7 +889,9 @@ module Language =
                 buildQuotationCached backend discreteContext (InverseSolvers.bisectSolver backend) Map.empty exprNoUnit
 
             let coreExpr =
-                <@ %core |> Scalar.ofRaw backend |> Scalar.retype<'S, 1, ModelSystem.state> @> // Retype unit back here
+                <@ Scalar.retype<'S, 1, ModelSystem.state> (Scalar.ofRaw backend %core) @>
+
+            assertNoClosureLambdas coreExpr
 
             let funcType =
                 typedefof<System.Func<_, _, _, _, _>>.MakeGenericType
@@ -938,36 +946,33 @@ module Language =
 
             let pIndex = paramIndex parameters
 
+            let addInt (a: int) (b: int) = a + b
             let ctx =
                 { GetParameter =
                     fun name ->
                         let idx = pIndex.[name]
-
-                        <@
-                            (%%Expr.Var pVar: FsVector<'S, 'V, ``parameter``>)
-                            |> Vector.itemAt backend idx
-                            |> Scalar.toRaw
-                        @>
+                        <@ Scalar.toRaw (Vector.itemAt backend idx (%%Expr.Var pVar: FsVector<'S, 'V, ``parameter``>)) @>
                   ParameterIndex = pIndex
                   Environment = fun _ -> failwith "Environment not supported in measures"
                   GetState =
                     fun name t ->
-                        let key = ShortCode.create name |> Option.defaultWith(fun _ -> failwithf "'%s' is not a valid state key name" name)
+                        let key = Option.defaultWith(fun _ -> failwithf "'%s' is not a valid state key name" name) (ShortCode.create name)
                         let offset = Units.removeUnitFromInt t
                         <@
                             let states = %%Expr.Var statesVar: CodedMap<FsVector<'S, 'V, ModelSystem.state>>
-                            let vec = states |> Map.find key
-                            Vector.itemAt backend ((%%Expr.Var tIdxVar: int) + offset) vec
-                            |> Scalar.toRaw
+                            let vec = Map.find key states
+                            Scalar.toRaw (Vector.itemAt backend (addInt (%%Expr.Var tIdxVar: int) offset) vec)
                         @>
-                  TimeVal = <@ Units.intToFloat (%%Expr.Var tIdxVar: int) |> backend.atomic.fromFloatS @>
-                  ThisVal = <@ (%%Expr.Var thisVar: FsScalar<'S, ModelSystem.state>) |> Scalar.toRaw @> }
+                  TimeVal = <@ backend.atomic.fromFloatS (Units.intToFloat (%%Expr.Var tIdxVar: int)) @>
+                  ThisVal = <@ Scalar.toRaw (%%Expr.Var thisVar: FsScalar<'S, ModelSystem.state>) @> }
 
             // NB The quotation compiler doesn't currently support units. Strip here and reapply later.
             let exprNoUnit = expr |> fun (ME expr) -> expr |> ME
             let core: Expr<'S> = buildQuotationCached backend ctx (InverseSolvers.bisectSolver backend) Map.empty exprNoUnit
 
-            let body = <@ %core |> Scalar.ofRaw backend |> Scalar.retype<'S, 1, ModelSystem.state> @>
+            let body = <@ Scalar.retype<'S, 1, ModelSystem.state> (Scalar.ofRaw backend %core) @>
+            assertNoClosureLambdas body
+
             let funcType =
                 typedefof<System.Func<_, _, _, _, _>>.MakeGenericType
                     [| pVar.Type; statesVar.Type; thisVar.Type; tIdxVar.Type; body.Type |]
