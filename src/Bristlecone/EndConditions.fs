@@ -55,7 +55,7 @@ module EndConditions =
     /// Given a list of solutions, which are ordered most recent first,
     /// returns `true` if there are at least `window` recent results, and
     /// the change within the recent results is no more than `tolerance`.
-    let whenNoBestValueImprovement window : EndCondition<'space> =
+    let whenObjectiveFlatInWindow window : EndCondition<'space> =
         fun results iteration ->
             rollingWindow window results iteration
             <| fun window ->
@@ -65,6 +65,22 @@ module EndConditions =
                     |> List.sumBy (fun (n, old) -> max 0.<``-logL``> (fst old - fst n))
 
                 if improvement <= defaultTolerance then
+                    NoImprovement
+                else
+                    Continue
+
+    /// Continually checks for improvement in the best value reached.
+    /// Stops only when improvements fail to be made.
+    let whenNoBestValueImprovement (window: int<iteration>) : EndCondition<'space> =
+        fun results _ ->
+            let n = Units.removeUnitFromInt window
+            if results.Length <= n then
+                Continue
+            else
+                let recentBest = results |> List.take n |> List.map fst |> List.min
+                let priorBest  = results |> List.skip n |> List.map fst |> List.min
+
+                if (priorBest - recentBest) <= defaultTolerance then
                     NoImprovement
                 else
                     Continue
@@ -143,8 +159,8 @@ module EndConditions =
                     Continue
 
     /// An `EndCondition` that calculates that segregates the most recent n results into
-    /// five bins, and runs a regression to detect a temporal variation in the mean
-    /// squared jumping distance (MSJD). The significance of the slope coefficient of a linear
+    /// five bins, and runs a regression to detect a temporal variation in the relative mean
+    /// squared jumping distances (MSJDs). The significance of the slope coefficient of a linear
     /// regression is assessed to determine if the MSJD is increasing through time for every
     /// parameter sequentially: if all p-values are >0.1, then the `EndCondition` is true.
     let stationarySquaredJumpDistance'
@@ -188,16 +204,21 @@ module EndConditions =
                             Continue
                         else
 
-                            let perParam =
-                                msjdBins
-                                |> List.transpose
-                                |> List.map (fun msjds ->
-                                    let x = [| 1. .. float (List.length msjds) |]
-                                    Statistics.Regression.slopeAndPValue x (msjds |> List.toArray))
+                            let perParamSeries = msjdBins |> List.transpose
+                            let paramCount = max 1 (List.length perParamSeries)
+                            let alpha = 0.05 / float paramCount // Bonferroni correction
 
-                            let valid = perParam |> List.map (fun (s, p) -> s, if Units.isNan p then 1.0 else p)
+                            let isStationary =
+                                perParamSeries
+                                |> List.forall (fun msjds ->
+                                    let meanMsjd = max 1e-12 (List.average msjds)
+                                    let x = [| 1. .. float msjds.Length |]
+                                    let s, p = Regression.slopeAndPValue x (msjds |> List.toArray)
+                                    let pSafe = if Units.isNan p then 1.0 else p
+                                    let relSlope = abs s / meanMsjd
+                                    relSlope < slopeTol || pSafe > alpha)
 
-                            if valid |> List.forall (fun (s, p) -> abs s < slopeTol && p > 0.1) then
+                            if isStationary then
                                 Stationary
                             else
                                 Continue
@@ -208,7 +229,7 @@ module EndConditions =
     /// True if there is no significant slope in mean squared jumping distances (MSJD),
     /// binned per 200 iterations and a regression of five bins.
     let stationarySquaredJumpDistance log : EndCondition<``optim-space``> =
-        stationarySquaredJumpDistance' 200<iteration> 5 1e-3 log
+        stationarySquaredJumpDistance' 200<iteration> 5 0.02 log
 
     /// Stops when acceptance rate is consistently within the
     /// defined range. Used to avoid stopping when not mixing.
@@ -309,7 +330,7 @@ module EndConditions =
                     whenStableAcceptanceRate 0.15 0.5 regularity 3 log results iter = Custom "Stable"
                     && whenStuck 1e-6<``-logL``> regularity results iter = Continue
                 then
-                    log (GeneralEvent(sprintf "[EndCondition] Well mixed"))
+                    log (DebugEvent("End Condition", sprintf "Well mixed"))
                     Custom "Well mixed"
                 else
                     Continue
@@ -351,14 +372,42 @@ module EndConditions =
                       whenWorstValuePlateaued 50<iteration>
                       atIteration 500<iteration> ]
 
-            /// Annealing will stop when either: there is little movement in parameter space;
-            /// no improvements are being made; or acceptance rates are very low.
-            let annealing<'S, 'V> : EndCondition<``optim-space``> =
+            /// Annealing in classical SA should stop when the chain reaches
+            /// equilibrium. An upper cap of 5,000 iterations is set.
+            let annealingClassical<'S, 'V> : EndCondition<``optim-space``> =
                 combineAny
                     [ whenNoBestValueImprovement 500<iteration>
                       whenStationary 1e-6<``optim-space``^2> 100<iteration>
-                      // whenAcceptanceRateOutside 0.1 1.0 regularity 5 ignore // TODO Fix: triggering on i=1
                       atIteration 5000<iteration> ]
+
+            /// Fast Simulated Annealing (FSA) annealing length following
+            /// Szu & Hartley (1987). Chains are shorter than CSA; should
+            /// be paired with Cauchy jumps. The length of each stage
+            /// is moderated by the dimensionality of the problem.
+            let annealingRelaxed<'S, 'V> : EndCondition<``optim-space``> =
+                fun results iter ->
+                match results with
+                | [] -> Continue
+                | (_, theta) :: _ ->
+
+                    let d = max 1 theta.Length
+                    let minSteps = 25<iteration> * d
+                    let varWindow = 10<iteration> * d
+                    let stuckWindow = 10<iteration> * d
+                    let maxSteps = 400<iteration> * d
+                    
+                    let cond =
+                        combineAny [ 
+                            combineAll [
+                                combineAny [
+                                    whenVarianceStabilised varWindow 0.10
+                                    whenStuck 1e-6<``-logL``> stuckWindow
+                                ]
+                                atIteration minSteps
+                            ]
+                            atIteration maxSteps ]
+
+                    cond results iter
 
 
     module Ensemble =

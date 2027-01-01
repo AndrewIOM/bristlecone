@@ -1097,11 +1097,12 @@ module MonteCarlo =
                             writeOut
                             <| GeneralEvent(
                                 sprintf
-                                    "Tuning is at %A (k=%i/%i)"
+                                    "Tuning is at %A (k=%i, min=%i, max=%i)"
                                     (newScales |> Array.map (fun s -> s.Scale))
                                     k
                                     settings.MinTuneLength
-                            )
+                                    settings.MaxTuneLength
+                                )
 
                         let stable =
                             match settings.RequiredStableCount with
@@ -1194,7 +1195,7 @@ module MonteCarlo =
                   PreTuneEnd = EndConditions.Profiles.SimulatedAnnealing.preTuning
                   Tuning = Tuning.TuningSettings.Default
                   StartAtBest = false
-                  AnnealStepEnd = EndConditions.Profiles.SimulatedAnnealing.annealing }
+                  AnnealStepEnd = EndConditions.Profiles.SimulatedAnnealing.annealingClassical }
 
             static member Fast =
                 { HeatStepLength = EndConditions.Profiles.SimulatedAnnealing.heatingRelaxed
@@ -1206,7 +1207,7 @@ module MonteCarlo =
                   PreTuneEnd = EndConditions.Profiles.SimulatedAnnealing.preTuning
                   Tuning = Tuning.TuningSettings.Default
                   StartAtBest = true
-                  AnnealStepEnd = EndConditions.Profiles.SimulatedAnnealing.annealing }
+                  AnnealStepEnd = EndConditions.Profiles.SimulatedAnnealing.annealingRelaxed }
 
 
         /// Run a homogenous Markov chain recursively until an end condition - `atEnd` - is met.
@@ -1377,7 +1378,7 @@ module MonteCarlo =
         let simulatedAnnealing
             (initialScale: float<``optim-space``>[])
             settings
-            endCondition
+            saEnd
             (machine: float -> float<``-logL``> -> float)
             (jump: System.Random -> float<``optim-space``> -> float -> unit -> float<``optim-space``>)
             cool
@@ -1444,7 +1445,7 @@ module MonteCarlo =
             let annealResult =
                 anneal
                     writeOut
-                    endCondition
+                    saEnd
                     settings.TemperatureFloor
                     (cool boilingPoint)
                     (homogenousChain tunedScale settings.AnnealStepEnd)
@@ -1552,7 +1553,7 @@ module MonteCarlo =
                 SimulatedAnnealing.simulatedAnnealing
                     initialScale
                     settings
-                    endCon
+                    (fun _ _ -> Continue)
                     SimulatedAnnealing.Machines.boltzmann
                     cauchyDraw
                     SimulatedAnnealing.CoolingSchemes.fastCauchyCoolingSchedule
