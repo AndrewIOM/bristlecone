@@ -1003,8 +1003,8 @@ module MonteCarlo =
 
                 static member Default =
                     { MinTuneLength = 1000<iteration>
-                      MaxTuneLength = 10000<iteration>
-                      RequiredStableCount = Some 20
+                      MaxTuneLength = 5000<iteration>
+                      RequiredStableCount = Some 10
                       TuneN = 20<iteration> }
 
             type ParamTuningState<[<Measure>] 's> =
@@ -1049,6 +1049,13 @@ module MonteCarlo =
                 (start: Solution<``optim-space``>)
                 =
 
+                let maxScales =
+                    domain
+                    |> Array.map (fun (_,_,con) ->
+                        match con with
+                        | Parameter.Constraint.Bounded(low,high) -> Some ((high - low) / 6.0)
+                        | _ -> None )
+
                 let rec tune (p: ParamTuningState<``optim-space``>[]) k history =
                     let chance: int = k / settings.MaxTuneLength
                     let parameterToChange = if p.Length = 1 then 0 else random.Next(0, p.Length)
@@ -1069,9 +1076,8 @@ module MonteCarlo =
                     | None -> failwith "Could not move in parameter space."
                     | Some(lNew, thetaNew) ->
                         let newScales =
-                            scalesToChange
-                            |> Array.zip thetaNew
-                            |> Array.map (fun (v, (pState, changed)) ->
+                            Array.zip3 thetaNew scalesToChange maxScales
+                            |> Array.map (fun (v, (pState, changed), maxScale) ->
                                 let pState = if changed then addToWindow pState v else pState
 
                                 if pState.Window.Length * 1<iteration> = settings.TuneN then
@@ -1089,7 +1095,12 @@ module MonteCarlo =
                                             pState.Scale * exp (1.0 * (Units.removeUnitFromFloat ar - 0.50))
                                         | _ -> pState.Scale
 
-                                    updateParamState pState newScale
+                                    let newScaleBounded =
+                                        match maxScale with
+                                        | Some maxScale -> min newScale maxScale
+                                        | None -> newScale
+
+                                    updateParamState pState newScaleBounded
                                 else
                                     pState)
 

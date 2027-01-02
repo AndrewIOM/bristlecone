@@ -352,7 +352,7 @@ module EndConditions =
         module SimulatedAnnealing =
 
             let preTuning<'S, 'V> : EndCondition<``optim-space``> =
-                combineAny [ whenVarianceStabilised 500<iteration> 0.02; atIteration 1500<iteration> ]
+                combineAny [ whenVarianceStabilised 500<iteration> 0.02; atIteration 5000<iteration> ]
 
             /// Requires equlibrium to be approximated within every
             /// heating step. Better for classical SA.
