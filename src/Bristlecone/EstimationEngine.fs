@@ -207,6 +207,7 @@ module EstimationEngine =
         type InterpolationMode =
             | Exact
             | Lower
+            | Upper
             | Linear
 
 

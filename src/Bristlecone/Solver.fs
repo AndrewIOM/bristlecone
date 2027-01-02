@@ -362,6 +362,7 @@ module Solver =
             function
             | Solver.Exact -> TimeIndex.IndexMode.Exact
             | Solver.Lower -> TimeIndex.IndexMode.Interpolate Statistics.Interpolate.lower
+            | Solver.Upper -> TimeIndex.IndexMode.Interpolate Statistics.Interpolate.upper
             | Solver.Linear -> TimeIndex.IndexMode.Interpolate Statistics.Interpolate.bilinear
 
         let private buildEnvIndex

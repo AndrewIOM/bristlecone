@@ -29,7 +29,7 @@ module Bristlecone =
                 MathNet.Numerics.Random.MersenneTwister(seed,false), seed
           Seed = None
           ToModelTime = DateMode.Conversion.CalendarDates.toYears
-          InterpolationGlobal = Solver.InterpolationMode.Lower
+          InterpolationGlobal = Solver.InterpolationMode.Upper
           InterpolationPerVariable = Map.empty
           Backend = Numerics.Backends.FsDiff.engine
           Conditioning = Conditioning.NoConditioning }
@@ -59,6 +59,22 @@ module Bristlecone =
     /// <returns></returns>
     let withOutput out (engine: EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'space>) =
         { engine with LogTo = out }
+
+    /// Hold the earlier (left-hand) environment observation constant until the next timestamp.
+    let withInterpolationEarlier (engine: EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'space>) =
+        { engine with InterpolationGlobal = Solver.InterpolationMode.Lower }
+
+    /// Hold the later (right-hand) environment observation constant until the next timestamp.
+    let withInterpolationLater (engine: EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'space>) =
+        { engine with InterpolationGlobal = Solver.InterpolationMode.Upper }
+
+    /// Linearly interpolate between adjacent environment observations.
+    let withInterpolationLinear (engine: EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'space>) =
+        { engine with InterpolationGlobal = Solver.InterpolationMode.Linear }
+
+    /// Require exact timestamp matches for all environment observations (no interpolation).
+    let withInterpolationExact (engine: EstimationEngine<'S, 'V, 'M, 'date, 'timespan, 'modelTimeUnit, 'state, 'space>) =
+        { engine with InterpolationGlobal = Solver.InterpolationMode.Exact }
 
     let withTimeConversion<'S, 'V, 'M, 'd, 'd2, 'timespan, 'timespan2, [<Measure>] 'modelTimeUnit, 'o1, [<Measure>] 'o2, [<Measure>] 'u, [<Measure>] 'optimSpace>
         (fn: DateMode.Conversion.ResolutionToModelUnits<'d2, 'timespan2, 'modelTimeUnit>)
@@ -552,6 +568,7 @@ module Bristlecone =
             function
             | Solver.Exact -> TimeIndex.IndexMode.Exact
             | Solver.Lower -> TimeIndex.IndexMode.Interpolate Statistics.Interpolate.lower
+            | Solver.Upper -> TimeIndex.IndexMode.Interpolate Statistics.Interpolate.upper
             | Solver.Linear -> TimeIndex.IndexMode.Interpolate Statistics.Interpolate.bilinear
 
         let eraseModelUnit (x: float<'modelTimeUnit>) : float<1> = Units.retype x
